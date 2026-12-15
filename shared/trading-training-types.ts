@@ -52,6 +52,37 @@ export interface TradingSignal {
   summary: string;
 }
 
+export interface BacktestMetricWindow {
+  label: string;
+  totalTrades: number;
+  netR: number;
+  expectancyR: number;
+  profitFactor: number;
+  maxDrawdownR: number;
+  edge: "positive" | "negative" | "flat";
+}
+
+export interface BacktestSensitivityResult {
+  riskReward: number;
+  signalThreshold: number;
+  totalTrades: number;
+  netR: number;
+  expectancyR: number;
+  edge: "positive" | "negative" | "flat";
+}
+
+export interface BacktestValidation {
+  splitMethod: "chronological_70_30";
+  inSample: BacktestMetricWindow;
+  outOfSample: BacktestMetricWindow;
+  walkForward: BacktestMetricWindow[];
+  parameterSensitivity: BacktestSensitivityResult[];
+  buyAndHoldReturnPct: number;
+  ambiguousBars: number;
+  status: "positive_out_of_sample" | "not_validated" | "insufficient_sample";
+  notes: string[];
+}
+
 export interface BacktestReport {
   symbol: string;
   source: string;
@@ -76,6 +107,7 @@ export interface BacktestReport {
   signalThreshold: number;
   edge: "positive" | "negative" | "flat";
   summary: string;
+  validation?: BacktestValidation;
 }
 
 export interface ExternalPaperReport {

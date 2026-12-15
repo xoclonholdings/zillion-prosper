@@ -1,7 +1,7 @@
 import { randomUUID } from "crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { placeWebullPaperOrder, placeWebullLiveOrder } from "./WebullBridge";
+import { placeWebullCloseOrder, placeWebullPaperOrder, placeWebullLiveOrder } from "./WebullBridge";
 import { TradingIntegrationsStore } from "./TradingIntegrationsStore";
 import { getLiveState, setKillSwitch } from "./LiveTradingEngine";
 
@@ -24,6 +24,7 @@ const ORDER_INPUT = {
   quantity: 1,
   orderType: "LIMIT" as const,
   limitPrice: 100,
+  riskAmount: 10,
 };
 
 describe("Webull environment safety", () => {
@@ -128,6 +129,33 @@ describe("Webull environment safety", () => {
     // A brand-new test user has no closed trades and no qualification —
     // canExecute must still be false even with the kill switch armed.
     expect(live.canExecute).toBe(false);
-    expect(live.blockers.join(" ")).toMatch(/qualification/i);
+    expect(live.blockers.join(" ")).toMatch(/simulation evidence/i);
+  });
+
+  it("a sandbox trade cannot be closed after the connection switches to production", async () => {
+    const userId = testUserId();
+    await TradingIntegrationsStore.connect({
+      userId,
+      provider: "webull",
+      fields: { appKey: "test-key", environment: "production", accountId: "ACC1" },
+      secrets: { appSecret: "test-secret" },
+    });
+    const result = await placeWebullCloseOrder(userId, ORDER_INPUT, "sandbox", "ACC1");
+    expect(result.ok).toBe(false);
+    expect(result.environment).toBe("production");
+    expect(result.message).toMatch(/refused/i);
+  });
+
+  it("a close order refuses an account different from the entry account", async () => {
+    const userId = testUserId();
+    await TradingIntegrationsStore.connect({
+      userId,
+      provider: "webull",
+      fields: { appKey: "test-key", environment: "sandbox", accountId: "ACC1" },
+      secrets: { appSecret: "test-secret" },
+    });
+    const result = await placeWebullCloseOrder(userId, ORDER_INPUT, "sandbox", "ACC2");
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/different|differs/i);
   });
 });

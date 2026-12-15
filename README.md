@@ -46,9 +46,15 @@ Live is implemented as a complete prerequisite-driven flow rather than a dead bl
 6. ZAR asks for any remaining qualification, production-certification, or risk-control requirement before a real order can be transmitted.
 7. Every Live order still requires an explicit user submit action and passes the server-side execution gates.
 
-`ZILLION_LIVE_TRADING_CERTIFIED` is fail-closed (`false`) by default and is an explicit production operator setting. It is not a compile-time permanent blocker. Set it to `true` only after the deployment/security certification for real-money execution is complete.
+Live proposals issue a short-lived, single-use approval bound to the exact account, symbol, direction, entry, stop, target, size, risk amount, and order type. Submission rejects changed, expired, or replayed approvals. Webull and Tradovate live orders enforce per-trade risk, accumulated open risk, daily-loss capacity, and drawdown capacity. Webull exits are pinned to the entry environment and account, and a rejected broker exit leaves the trade record open.
+
+`ZILLION_LIVE_TRADING_CERTIFIED` is fail-closed (`false`) by default and is an explicit production operator setting. It is not a compile-time permanent blocker. Set it to `true` only after the deployment/security certification for real-money execution is complete. Numeric limits use ZILLION's recorded live activity; certification must also reconcile manual or otherwise external broker activity before relying on them as account-wide limits.
 
 No autonomous scheduler that transmits live trades is started by the application.
+
+### Strategy validation
+
+Backtests include net-of-cost results, a chronological 70/30 in-sample/out-of-sample split, three sequential evaluation windows, parameter-sensitivity diagnostics, buy-and-hold context, and stop-first accounting for bars that touch both stop and target. Positive out-of-sample status requires at least 20 holdout trades. Sequential windows and sensitivity runs are stability diagnostics, not automatic parameter optimization or proof of a live edge.
 
 ## Investing experience
 
@@ -75,10 +81,11 @@ Shared-domain selections transition directly into the corresponding ZCOS authori
 
 ## Local development
 
-1. Copy `.env.example` to `.env` and set a random `ZILLION_CAPABILITY_SECRET` of at least 32 characters. Configure the same secret in ZAR.
-2. Start the ZCOS/ZAR API on port 5000.
-3. Run `npm install` and `npm run dev` for the Capital API on port 5001.
-4. In a second process, run `npm run dev:client` for the client on port 3000.
+1. Use Node.js 20.19 or newer (or a compatible newer release declared by the current build toolchain).
+2. Copy `.env.example` to `.env` and set a random `ZILLION_CAPABILITY_SECRET` of at least 32 characters. Configure the same secret in ZAR.
+3. Start the ZCOS/ZAR API on port 5000.
+4. Run `npm ci` and `npm run dev` for the Capital API on port 5001.
+5. In a second process, run `npm run dev:client` for the client on port 3000.
 
 Direct anonymous entry is intentionally unavailable. Open ZAR and use its Capital link so ZCOS can issue the owner-bound launch grant. `CAPITAL_DEV_OWNER_ID` is accepted only outside production.
 

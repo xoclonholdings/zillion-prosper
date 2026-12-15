@@ -2,7 +2,8 @@ import type { Express } from "express";
 
 import type { AuthorizationDecision } from "../../shared/trading-types";
 import { isAuthenticated } from "../localAuth";
-import { getLiveState } from "../zcos/trading/LiveTradingEngine";
+import { authorizeLiveOrderRisk, getLiveState } from "../zcos/trading/LiveTradingEngine";
+import { consumeLiveOrderApproval } from "../zcos/trading/LiveOrderApproval";
 import { authorizePaperTrade } from "../zcos/trading/TradingGovernanceEngine";
 import { TradingStore } from "../zcos/trading/TradingStore";
 import { classifyGovernanceError } from "../services/ErrorContract";
@@ -21,6 +22,27 @@ import {
   requireFields,
   findUserThesis,
 } from "./trading-route-helpers";
+
+function tradovateApprovalPayload(b: Record<string, any>): Record<string, unknown> {
+  return {
+    accountId: toNumber(b.accountId),
+    accountSpec: String(b.accountSpec),
+    action: b.action === "Sell" ? "Sell" : "Buy",
+    symbol: String(b.symbol).toUpperCase(),
+    orderQty: toNumber(b.orderQty),
+    orderType: b.orderType === "Limit" ? "Limit" : "Market",
+    price: b.price === undefined ? null : toNumber(b.price),
+    thesisId: b.thesisId ? String(b.thesisId) : null,
+    market: String(b.market),
+    assetClass: String(b.assetClass),
+    direction: String(b.direction),
+    entry: toNumber(b.entry),
+    stop: toNumber(b.stop),
+    target: toNumber(b.target),
+    size: toNumber(b.size),
+    riskAmount: toNumber(b.riskAmount),
+  };
+}
 
 export function registerTradingTradovateRoutes(app: Express): void {
   app.get("/api/trading/tradovate/status", isAuthenticated, async (req: any, res) => {
@@ -121,6 +143,23 @@ export function registerTradingTradovateRoutes(app: Express): void {
       });
     }
 
+    if (status.environment === "live") {
+      const risk = await authorizeLiveOrderRisk(userId, toNumber(b.riskAmount));
+      if (!risk.authorized) {
+        return res.status(403).json({
+          error: `Live order blocked by numeric risk limits: ${risk.blockers.join(" ")}`,
+          risk: risk.snapshot,
+        });
+      }
+      const approval = await consumeLiveOrderApproval(
+        userId,
+        "tradovate",
+        b.approvalToken,
+        tradovateApprovalPayload(b),
+      );
+      if (!approval.approved) return res.status(403).json({ error: approval.error });
+    }
+
     const result = await placeTradovateOrder(userId, {
       accountId: toNumber(b.accountId),
       accountSpec: String(b.accountSpec),
@@ -159,6 +198,7 @@ export function registerTradingTradovateRoutes(app: Express): void {
       executionEnvironment: status.environment === "live" ? "live" : "external_paper",
       executionProvider: "tradovate",
       externalOrderId: String(result.orderId),
+      externalAccountId: String(b.accountId),
       externalOrderStatus: "submitted",
       externalNote: `Tradovate accepted the order (id ${result.orderId}).`,
     });

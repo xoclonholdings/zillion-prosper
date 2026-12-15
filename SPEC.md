@@ -121,13 +121,21 @@ ZAR checks the owner context and then asks only for what is missing:
 3. Account selection when more than one account exists.
 4. Current market-data access when a quote is required.
 5. Qualification or testing evidence required by Trading Governance.
-6. Armed risk controls.
+6. Armed risk controls with positive per-trade, daily-loss, and drawdown limits.
 7. Explicit production certification setting.
-8. Explicit user confirmation of the exact order.
+8. Explicit user confirmation of the exact order through a short-lived, single-use approval bound to the complete execution and risk payload.
 
 Webull account data uses the provider's account-list, account-position, account-balance, and order-history APIs when the connected credential has the required access token. Tradovate remains available for supported futures execution.
 
+Live order authorization rechecks per-trade risk, existing open risk, recorded daily loss, and recorded drawdown before any provider call. Webull close orders must resolve to the entry trade's environment and, when recorded, its original account. A rejected external exit does not close the internal trade record.
+
+Numeric live limits are computed from ZILLION-recorded live trades. Production certification must reconcile external or manual broker activity before treating these limits as complete account-wide protection.
+
 A missing prerequisite is a request for user/operator input, not a fake success state.
+
+## Backtest validation
+
+Backtest reports include chronological 70/30 holdout metrics, three sequential evaluation windows, parameter-sensitivity diagnostics, buy-and-hold context, and the count of ambiguous bars resolved stop-first. Positive out-of-sample status requires at least 20 holdout trades. These diagnostics do not retrain parameters, optimize a strategy, or establish a live edge by themselves.
 
 ## Investing
 

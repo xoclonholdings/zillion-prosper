@@ -9,7 +9,7 @@ import { registerCapitalAgentRoutes } from "./routes-modules/capital-agent";
 import { registerTradingRoutes } from "./routes-modules/trading";
 import { registerTradingProgressionRoutes } from "./routes-modules/trading-progression";
 import { registerTradingTrainingRoutes } from "./routes-modules/trading-training";
-import { LIVE_TRADING_CERTIFICATION } from "./zcos/trading/LiveCertification";
+import { isLiveTradingCertified } from "./zcos/trading/LiveCertification";
 
 const app = express();
 app.set("trust proxy", 1);
@@ -38,8 +38,10 @@ app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "zillion-prosper-capital",
-    liveTradingCertified: LIVE_TRADING_CERTIFICATION.certified,
-    liveTradingStatus: "blocked_pending_separate_certification",
+    liveTradingCertified: isLiveTradingCertified(),
+    liveTradingStatus: isLiveTradingCertified()
+      ? "certified_subject_to_order_gates"
+      : "blocked_pending_separate_certification",
   });
 });
 
