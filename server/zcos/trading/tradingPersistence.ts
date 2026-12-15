@@ -145,6 +145,90 @@ export async function writeTradingObject<T>(scope: string, key: string, data: T)
   await fs.writeFile(fallbackFile(scope, key), JSON.stringify(data, null, 2), "utf8");
 }
 
+/** List objects in one internal scope, with an optional storage-key prefix. */
+export async function listTradingObjects<T>(scope: string, keyPrefix?: string): Promise<Array<{ key: string; data: T }>> {
+  if (tradingDbAvailable() || tradingPersistenceRequired()) {
+    if (await ensureTable()) {
+      const result: any = await db!.execute(sql`
+        SELECT key, data FROM trading_state WHERE scope = ${scope}
+      `);
+      const rows = result?.rows ?? (Array.isArray(result) ? result : []);
+      return rows
+        .filter((row: any) => row?.key != null && row?.data != null)
+        .map((row: any) => ({ key: String(row.key), data: row.data as T }))
+        .filter((row: { key: string }) => !keyPrefix || row.key.startsWith(keyPrefix));
+    }
+    if (tradingPersistenceRequired()) {
+      throw new Error(`Unable to list trading state ${scope} from PostgreSQL.`);
+    }
+  }
+  try {
+    const prefix = `${scope.replace(/[^a-zA-Z0-9_-]/g, "_")}__${(keyPrefix || "").replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    const files = (await fs.readdir(FALLBACK_DIR)).filter((file) => file.startsWith(prefix) && file.endsWith(".json"));
+    const rows: Array<{ key: string; data: T }> = [];
+    for (const file of files) {
+      try {
+        const raw = await fs.readFile(path.resolve(FALLBACK_DIR, file), "utf8");
+        rows.push({ key: file.slice(prefix.length, -5), data: JSON.parse(raw) as T });
+      } catch {
+        /* Ignore malformed development-only fallback files. */
+      }
+    }
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+type CreatedTradingObject<T> = { created: true; value: T } | { created: false; value: T };
+const creationLocks = new Map<string, Promise<void>>();
+
+/**
+ * Atomically creates a durable object, or returns the existing value.
+ * PostgreSQL uses INSERT ... ON CONFLICT DO NOTHING across app instances;
+ * the development JSON fallback serializes creation per key in this process.
+ */
+export async function createTradingObjectOnce<T>(
+  scope: string,
+  key: string,
+  data: T,
+): Promise<CreatedTradingObject<T>> {
+  if (tradingDbAvailable() || tradingPersistenceRequired()) {
+    if (await ensureTable()) {
+      const inserted: any = await db!.execute(sql`
+        INSERT INTO trading_state (scope, key, data, updated_at)
+        VALUES (${scope}, ${key}, ${JSON.stringify(data)}::jsonb, now())
+        ON CONFLICT (scope, key) DO NOTHING
+        RETURNING data
+      `);
+      const insertedRows = inserted?.rows ?? (Array.isArray(inserted) ? inserted : []);
+      if (insertedRows.length > 0) return { created: true, value: data };
+      const existing = await readTradingState<T>(scope, key);
+      if (existing !== null) return { created: false, value: existing };
+      throw new Error(`Unable to create or read trading state ${scope}/${key}.`);
+    }
+    if (tradingPersistenceRequired()) {
+      throw new Error(`Unable to create trading state ${scope}/${key} in PostgreSQL.`);
+    }
+  }
+
+  const lockKey = `${scope}:${key}`;
+  const previous = creationLocks.get(lockKey) || Promise.resolve();
+  const run = previous.then(async (): Promise<CreatedTradingObject<T>> => {
+    const existing = await readTradingObject<T>(scope, key);
+    if (existing !== null) return { created: false, value: existing };
+    await writeTradingObject(scope, key, data);
+    return { created: true, value: data };
+  });
+  const tracked = run.then(() => undefined, () => undefined);
+  creationLocks.set(lockKey, tracked);
+  try {
+    return await run;
+  } finally {
+    if (creationLocks.get(lockKey) === tracked) creationLocks.delete(lockKey);
+  }
+}
+
 type ConsumableTradingState = { consumedAt?: string };
 
 const consumptionLocks = new Map<string, Promise<void>>();

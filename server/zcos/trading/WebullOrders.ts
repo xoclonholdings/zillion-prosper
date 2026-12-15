@@ -38,6 +38,8 @@ export interface WebullLiveOrderInput extends WebullOrderInput {
 
 export interface WebullOrderResult {
   ok: boolean;
+  /** `unknown` means a transport/server failure may have reached the broker. */
+  outcome?: "accepted" | "rejected" | "unknown";
   orderId?: string;
   clientOrderId?: string;
   environment: ExecutionAdapterStatus["mode"];
@@ -107,17 +109,25 @@ export async function placeWebullOrder(userId: string, input: WebullOrderInput):
   });
 
   if (result.error) {
-    return { ok: false, environment: status.mode, message: `Could not reach Webull: ${result.error}` };
-  }
-  if (!result.ok) {
     return {
       ok: false,
+      outcome: "unknown",
+      environment: status.mode,
+      message: `Could not reach Webull: ${result.error}. The order outcome is unknown; reconcile the client order id before any retry.`,
+    };
+  }
+  if (!result.ok) {
+    const ambiguous = result.status === 408 || result.status === 409 || (result.status || 0) >= 500;
+    return {
+      ok: false,
+      outcome: ambiguous ? "unknown" : "rejected",
       environment: status.mode,
       message: explainWebullAuthFailure(`HTTP ${result.status}: ${result.text.slice(0, 400)}`, candidate.endpoint),
     };
   }
   return {
     ok: true,
+    outcome: "accepted",
     orderId: extractOrderId(result.data, clientOrderId),
     clientOrderId,
     environment: status.mode,

@@ -48,6 +48,7 @@ type Proposal = {
   thesisId?: string;
   approvalToken?: string;
   approvalExpiresAt?: string;
+  orderIntentId?: string;
   timeframe?: string;
   setupType?: string;
   reason?: string;
@@ -246,8 +247,8 @@ export function LiveWorkspace() {
       setError("ZAR's proposal is missing required order information.");
       return;
     }
-    if (!proposal.approvalToken) {
-      setError("This proposal has no valid production approval. Ask ZAR for a fresh Live proposal before submitting.");
+    if (!proposal.approvalToken || !proposal.orderIntentId) {
+      setError("This proposal has no valid production approval or durable order identity. Ask ZAR for a fresh Live proposal before submitting.");
       return;
     }
     setBusy(true);
@@ -258,6 +259,7 @@ export function LiveWorkspace() {
         body: JSON.stringify({
           thesisId: proposal.thesisId,
           approvalToken: proposal.approvalToken,
+          orderIntentId: proposal.orderIntentId,
           market: "US",
           assetClass: "stock",
           symbol: proposal.symbol,

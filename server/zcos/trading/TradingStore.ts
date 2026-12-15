@@ -486,6 +486,12 @@ export const TradingStore = {
 
   async openPaperTrade(input: Omit<PaperTrade, "id" | "createdAt" | "updatedAt" | "status">): Promise<PaperTrade> {
     const trades = await readJsonArray<PaperTrade>(PAPER_TRADES_PATH);
+    if (input.externalOrderIntentId) {
+      const existing = trades.find((trade) =>
+        trade.userId === input.userId && trade.externalOrderIntentId === input.externalOrderIntentId
+      );
+      if (existing) return existing;
+    }
     const timestamp = now();
     const trade: PaperTrade = {
       ...input,
@@ -500,6 +506,30 @@ export const TradingStore = {
     await writeJsonArray(PAPER_TRADES_PATH, [trade, ...trades]);
     await this.appendMemory(`Paper trade opened: ${trade.symbol} ${trade.direction} entry ${trade.entry}, stop ${trade.stop}, target ${trade.target}. Authorization: ${trade.authorizationDecision || "not recorded"}.`);
     return trade;
+  },
+
+  async updateExternalOrderState(input: {
+    userId: string;
+    intentId: string;
+    externalOrderId?: string;
+    externalOrderStatus: NonNullable<PaperTrade["externalOrderStatus"]>;
+    externalNote: string;
+  }): Promise<PaperTrade | null> {
+    const trades = await readJsonArray<PaperTrade>(PAPER_TRADES_PATH);
+    const index = trades.findIndex((trade) =>
+      trade.userId === input.userId && trade.externalOrderIntentId === input.intentId
+    );
+    if (index === -1) return null;
+    const updated: PaperTrade = {
+      ...trades[index],
+      externalOrderId: input.externalOrderId || trades[index].externalOrderId,
+      externalOrderStatus: input.externalOrderStatus,
+      externalNote: input.externalNote,
+      updatedAt: now(),
+    };
+    trades[index] = updated;
+    await writeJsonArray(PAPER_TRADES_PATH, trades);
+    return updated;
   },
 
   async closePaperTrade(input: {

@@ -9,6 +9,7 @@ import { registerTradingWebullRoutes } from "./trading-webull";
 import { registerTradingPolymarketRoutes } from "./trading-polymarket";
 import { registerTradingTradovateRoutes } from "./trading-tradovate";
 import { registerTradingSimulationRoutes } from "./trading-simulation";
+import { registerTradingExecutionRoutes } from "./trading-execution";
 
 /**
  * Phase 1 Trading Intelligence routes — split by domain across the
@@ -26,5 +27,6 @@ export function registerTradingRoutes(app: Express): void {
   registerTradingWebullRoutes(app);
   registerTradingPolymarketRoutes(app);
   registerTradingTradovateRoutes(app);
+  registerTradingExecutionRoutes(app);
   registerTradingSimulationRoutes(app);
 }

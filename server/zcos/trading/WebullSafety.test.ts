@@ -68,7 +68,24 @@ describe("Webull environment safety", () => {
     // the point here is that it was NOT refused for being the wrong
     // environment; it got past the guard clause.
     expect(result.message).not.toMatch(/refused/i);
+    expect(result.outcome).toBe("rejected");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks a Webull transport failure unknown instead of safe to retry", async () => {
+    const userId = testUserId();
+    await TradingIntegrationsStore.connect({
+      userId,
+      provider: "webull",
+      fields: { appKey: "test-key", environment: "sandbox", accountId: "ACC1" },
+      secrets: { appSecret: "test-secret" },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("simulated timeout"); }));
+
+    const result = await placeWebullPaperOrder(userId, ORDER_INPUT);
+    expect(result.ok).toBe(false);
+    expect(result.outcome).toBe("unknown");
+    expect(result.message).toMatch(/reconcile/i);
   });
 
   it("placeWebullLiveOrder refuses when the connection is configured for sandbox", async () => {
