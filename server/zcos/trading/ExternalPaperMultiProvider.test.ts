@@ -94,6 +94,6 @@ describe("Tradovate connection recognized outside its own bridge", () => {
     });
     const live = await getLiveState(userId);
     expect(live.brokerConnected).toBe(false);
-    expect(live.blockers.join(" ")).toMatch(/no broker/i);
+    expect(live.blockers.join(" ")).toMatch(/real brokerage account connected/i);
   });
 });

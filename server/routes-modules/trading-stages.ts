@@ -10,6 +10,7 @@ import {
 import { getExternalPaperReport } from "../zcos/trading/ExternalPaperEngine";
 import { getQualificationReport } from "../zcos/trading/QualificationEngine";
 import { getLiveState, saveLiveConfig, setKillSwitch } from "../zcos/trading/LiveTradingEngine";
+import { createLiveOrderApproval } from "../zcos/trading/LiveOrderApproval";
 import { userIdFrom, toNumber } from "./trading-route-helpers";
 
 /** Progression stages beyond paper trading: external paper, evaluation, qualification, live. */
@@ -53,14 +54,38 @@ export function registerTradingStagesRoutes(app: Express): void {
     res.json({ state: await getLiveState(userIdFrom(req)) });
   });
 
+  // Prepares a short-lived approval; a separate exact-order submission is
+  // still required. This is the two-step path for providers without a
+  // proposal endpoint that already embeds an approval token.
+  app.post("/api/trading/live/approvals", isAuthenticated, async (req: any, res) => {
+    const provider = String((req.body || {}).provider || "").toLowerCase();
+    const order = (req.body || {}).order;
+    if (!["webull", "tradovate"].includes(provider)) {
+      return res.status(400).json({ error: "A supported live execution provider is required." });
+    }
+    if (!order || typeof order !== "object" || Array.isArray(order)) {
+      return res.status(400).json({ error: "The exact order object is required." });
+    }
+    try {
+      const approval = await createLiveOrderApproval(userIdFrom(req), provider, order);
+      res.json(approval);
+    } catch (error: any) {
+      res.status(400).json({ error: error?.message || "Could not prepare the order approval." });
+    }
+  });
+
   app.patch("/api/trading/live/config", isAuthenticated, async (req: any, res) => {
     const b = req.body || {};
     const patch: Record<string, unknown> = {};
     for (const k of ["maxRiskPerTrade", "maxDailyLoss", "maxTotalDrawdown"]) {
       if (b[k] !== undefined) patch[k] = toNumber(b[k]);
     }
-    await saveLiveConfig(userIdFrom(req), patch);
-    res.json({ state: await getLiveState(userIdFrom(req)) });
+    try {
+      await saveLiveConfig(userIdFrom(req), patch);
+      res.json({ state: await getLiveState(userIdFrom(req)) });
+    } catch (error: any) {
+      res.status(400).json({ error: error?.message || "Invalid live risk configuration." });
+    }
   });
 
   app.post("/api/trading/live/kill-switch", isAuthenticated, async (req: any, res) => {

@@ -144,3 +144,55 @@ export async function writeTradingObject<T>(scope: string, key: string, data: T)
   await fs.mkdir(FALLBACK_DIR, { recursive: true });
   await fs.writeFile(fallbackFile(scope, key), JSON.stringify(data, null, 2), "utf8");
 }
+
+type ConsumableTradingState = { consumedAt?: string };
+
+const consumptionLocks = new Map<string, Promise<void>>();
+
+/**
+ * Atomically marks a stored object consumed and returns it exactly once.
+ * PostgreSQL uses a conditional UPDATE so concurrent application instances
+ * cannot both consume the same approval. The local JSON fallback serializes
+ * consumption per key within this process for development and tests.
+ */
+export async function consumeTradingObjectOnce<T extends ConsumableTradingState>(
+  scope: string,
+  key: string,
+  consumedAt = new Date().toISOString(),
+): Promise<T | null> {
+  if (tradingDbAvailable() || tradingPersistenceRequired()) {
+    if (await ensureTable()) {
+      const result: any = await db!.execute(sql`
+        UPDATE trading_state
+        SET data = jsonb_set(data, '{consumedAt}', ${JSON.stringify(consumedAt)}::jsonb, false),
+            updated_at = now()
+        WHERE scope = ${scope}
+          AND key = ${key}
+          AND data->>'consumedAt' IS NULL
+        RETURNING data
+      `);
+      const rows = result?.rows ?? (Array.isArray(result) ? result : []);
+      return rows.length > 0 && rows[0]?.data != null ? (rows[0].data as T) : null;
+    }
+    if (tradingPersistenceRequired()) {
+      throw new Error(`Unable to consume trading state ${scope}/${key} from PostgreSQL.`);
+    }
+  }
+
+  const lockKey = `${scope}:${key}`;
+  const previous = consumptionLocks.get(lockKey) || Promise.resolve();
+  const run = previous.then(async () => {
+    const stored = await readTradingObject<T>(scope, key);
+    if (!stored || stored.consumedAt) return null;
+    const consumed = { ...stored, consumedAt } as T;
+    await writeTradingObject(scope, key, consumed);
+    return consumed;
+  });
+  const tracked = run.then(() => undefined, () => undefined);
+  consumptionLocks.set(lockKey, tracked);
+  try {
+    return await run;
+  } finally {
+    if (consumptionLocks.get(lockKey) === tracked) consumptionLocks.delete(lockKey);
+  }
+}

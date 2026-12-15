@@ -24,7 +24,9 @@ export { getWebullMarketQuote, recommendWebullSymbol } from "./WebullMarketData"
 export {
   placeWebullOrder,
   placeWebullPaperOrder,
+  placeWebullCloseOrder,
   placeWebullLiveOrder,
   type WebullOrderInput,
+  type WebullLiveOrderInput,
   type WebullOrderResult,
 } from "./WebullOrders";

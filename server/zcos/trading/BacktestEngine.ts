@@ -1,5 +1,9 @@
 import type { TradingAssetClass } from "../../../shared/trading-types";
-import type { BacktestReport } from "../../../shared/trading-training-types";
+import type {
+  BacktestMetricWindow,
+  BacktestReport,
+  BacktestValidation,
+} from "../../../shared/trading-training-types";
 
 import { getHistoricalBars, type MarketBar } from "./MarketDataService";
 import { averageTrueRange } from "./MarketDataService";
@@ -54,7 +58,7 @@ export function backtestOverBars(
   input: Pick<
     BacktestInput,
     "riskReward" | "signalThreshold" | "maxHoldBars" | "asset" | "slippageBps" | "commissionR"
-  >,
+  > & { includeDiagnostics?: boolean },
 ): BacktestReport | null {
   const riskReward = input.riskReward && input.riskReward >= 1 ? input.riskReward : 3;
   const signalThreshold = input.signalThreshold ?? 40;
@@ -69,6 +73,7 @@ export function backtestOverBars(
   let wins = 0;
   let losses = 0;
   let timeouts = 0;
+  let ambiguousBars = 0;
   let holdSum = 0;
 
   let i = WARMUP;
@@ -111,6 +116,10 @@ export function backtestOverBars(
     for (let j = i + 1; j < Math.min(i + 1 + maxHoldBars, bars.length); j++) {
       const hit = resolveAgainstRange(direction, stop, target, bars[j].h, bars[j].l);
       if (hit) {
+        const bothLevelsHit = direction === "long"
+          ? bars[j].h >= target && bars[j].l <= stop
+          : bars[j].l <= target && bars[j].h >= stop;
+        if (bothLevelsHit) ambiguousBars++;
         record(hit.outcome === "win" ? riskReward : -1, false, j - i);
         i = j + 1;
         resolved = true;
@@ -185,6 +194,105 @@ export function backtestOverBars(
     signalThreshold,
     edge,
     summary,
+    validation: input.includeDiagnostics === false
+      ? undefined
+      : buildValidation(symbol, bars, dates, source, input, rMultiples, ambiguousBars, riskReward, signalThreshold),
+  };
+}
+
+function windowMetrics(label: string, values: number[]): BacktestMetricWindow {
+  const netR = values.reduce((sum, value) => sum + value, 0);
+  const wins = values.filter((value) => value > 0);
+  const losses = values.filter((value) => value < 0);
+  const grossWin = wins.reduce((sum, value) => sum + value, 0);
+  const grossLoss = Math.abs(losses.reduce((sum, value) => sum + value, 0));
+  let equity = 0;
+  let peak = 0;
+  let maxDrawdownR = 0;
+  for (const value of values) {
+    equity += value;
+    peak = Math.max(peak, equity);
+    maxDrawdownR = Math.max(maxDrawdownR, peak - equity);
+  }
+  const expectancyR = values.length ? netR / values.length : 0;
+  return {
+    label,
+    totalTrades: values.length,
+    netR: round2(netR),
+    expectancyR: round2(expectancyR),
+    profitFactor: grossLoss > 0 ? round2(grossWin / grossLoss) : grossWin > 0 ? 99 : 0,
+    maxDrawdownR: round2(maxDrawdownR),
+    edge: expectancyR > 0.05 ? "positive" : expectancyR < -0.05 ? "negative" : "flat",
+  };
+}
+
+function buildValidation(
+  symbol: string,
+  bars: MarketBar[],
+  dates: string[],
+  source: string,
+  input: Pick<BacktestInput, "riskReward" | "signalThreshold" | "maxHoldBars" | "asset" | "slippageBps" | "commissionR">,
+  rMultiples: number[],
+  ambiguousBars: number,
+  riskReward: number,
+  signalThreshold: number,
+): BacktestValidation {
+  const split = Math.min(rMultiples.length - 1, Math.max(1, Math.floor(rMultiples.length * 0.7)));
+  const inSample = windowMetrics("First 70% of trades (in-sample)", rMultiples.slice(0, split));
+  const outOfSample = windowMetrics("Final 30% of trades (out-of-sample)", rMultiples.slice(split));
+  const walkForward = Array.from({ length: 3 }, (_, index) => {
+    const start = Math.floor((index * rMultiples.length) / 3);
+    const end = Math.floor(((index + 1) * rMultiples.length) / 3);
+    return windowMetrics(`Sequential window ${index + 1}`, rMultiples.slice(start, end));
+  });
+
+  const variants = [
+    { riskReward: Math.max(1, riskReward - 0.5), signalThreshold },
+    { riskReward: riskReward + 0.5, signalThreshold },
+    { riskReward, signalThreshold: Math.max(0, signalThreshold - 10) },
+    { riskReward, signalThreshold: Math.min(100, signalThreshold + 10) },
+  ].filter((variant, index, all) => all.findIndex((candidate) =>
+    candidate.riskReward === variant.riskReward && candidate.signalThreshold === variant.signalThreshold,
+  ) === index);
+  const parameterSensitivity = variants.map((variant) => {
+    const report = backtestOverBars(symbol, bars, dates, source, {
+      ...input,
+      ...variant,
+      includeDiagnostics: false,
+    });
+    return {
+      ...variant,
+      totalTrades: report?.totalTrades || 0,
+      netR: report?.netR || 0,
+      expectancyR: report?.expectancyR || 0,
+      edge: report?.edge || ("flat" as const),
+    };
+  });
+  const firstClose = bars[WARMUP]?.c || 0;
+  const lastClose = bars[bars.length - 1]?.c || 0;
+  const buyAndHoldReturnPct = firstClose > 0 ? round2(((lastClose - firstClose) / firstClose) * 100) : 0;
+  const status = outOfSample.totalTrades < 20
+    ? "insufficient_sample"
+    : outOfSample.edge === "positive"
+      ? "positive_out_of_sample"
+      : "not_validated";
+
+  return {
+    splitMethod: "chronological_70_30",
+    inSample,
+    outOfSample,
+    walkForward,
+    parameterSensitivity,
+    buyAndHoldReturnPct,
+    ambiguousBars,
+    status,
+    notes: [
+      "The 70/30 split and sequential windows preserve time order; no future trades are used to evaluate earlier windows.",
+      "Sequential windows evaluate stability but do not retrain parameters. Parameter-sensitivity runs are diagnostics, not optimization.",
+      "When one bar touches both stop and target, the resolver assumes the stop occurred first.",
+      `Buy-and-hold return over the tested bars is ${buyAndHoldReturnPct}%; this is market context, not a capital-matched comparison to R-multiples.`,
+      "At least 20 out-of-sample trades are required before positive out-of-sample status can be assigned.",
+    ],
   };
 }
 

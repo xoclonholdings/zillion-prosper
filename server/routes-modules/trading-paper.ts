@@ -9,7 +9,7 @@ import type {
 import { authorizePaperTrade, governanceReview } from "../zcos/trading/TradingGovernanceEngine";
 import { TradingStore } from "../zcos/trading/TradingStore";
 import { resolveOpenPaperTrades } from "../zcos/trading/TradeAutoResolver";
-import { placeWebullOrder } from "../zcos/trading/WebullBridge";
+import { placeWebullCloseOrder } from "../zcos/trading/WebullBridge";
 import { classifyGovernanceError } from "../services/ErrorContract";
 import { zarErrorMessage } from "../../shared/error-contract";
 import {
@@ -155,27 +155,47 @@ export function registerTradingPaperRoutes(app: Express): void {
     const missing = requireFields(req.body || {}, ["exitPrice"]);
     if (missing) return res.status(400).json({ error: `${missing} is required` });
 
+    const userId = userIdFrom(req);
+    const trades = await TradingStore.listPaperTrades(userId);
+    const existing = trades.find((candidate) => candidate.id === req.params.id);
+    if (!existing) return res.status(404).json({ error: "Paper trade not found" });
+
+    // Submit the external exit first. A rejected or environment-mismatched
+    // broker exit must not be recorded as a successfully closed trade.
+    let webullOrder;
+    if (
+      existing.status === "open" &&
+      existing.executionProvider === "webull" &&
+      ["submitted", "filled"].includes(existing.externalOrderStatus || "")
+    ) {
+      const expectedEnvironment =
+        existing.executionEnvironment === "external_paper" || existing.executionMode === "external_paper"
+          ? "sandbox"
+          : "production";
+      webullOrder = await placeWebullCloseOrder(userId, {
+        symbol: existing.symbol,
+        side: existing.direction === "short" ? "BUY" : "SELL",
+        quantity: existing.size || 1,
+        orderType: "LIMIT",
+        limitPrice: toNumber(req.body.exitPrice),
+      }, expectedEnvironment, existing.externalAccountId);
+      if (!webullOrder.ok) {
+        return res.status(409).json({
+          error: `The trade remains open because the broker exit was not accepted: ${webullOrder.message}`,
+          webullOrder,
+        });
+      }
+    }
+
     const trade = await TradingStore.closePaperTrade({
       id: req.params.id,
-      userId: userIdFrom(req),
+      userId,
       exitPrice: toNumber(req.body.exitPrice),
       exitReason: req.body.exitReason,
       lessonsLearned: toArray(req.body.lessonsLearned),
       ruleViolations: toArray(req.body.ruleViolations),
     });
     if (!trade) return res.status(404).json({ error: "Paper trade not found" });
-
-    // If the entry filled on Webull, flatten the position there too.
-    let webullOrder;
-    if (trade.executionProvider === "webull" && trade.externalOrderStatus === "submitted") {
-      webullOrder = await placeWebullOrder(userIdFrom(req), {
-        symbol: trade.symbol,
-        side: trade.direction === "short" ? "BUY" : "SELL",
-        quantity: trade.size || 1,
-        orderType: "LIMIT",
-        limitPrice: toNumber(req.body.exitPrice),
-      });
-    }
     res.json({ trade, webullOrder });
   });
 

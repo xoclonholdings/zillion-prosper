@@ -2,7 +2,7 @@ import { randomUUID } from "crypto";
 
 import type { ExecutionAdapterStatus } from "./ExecutionAdapterTypes";
 import { getWebullStatus } from "./WebullAuth";
-import { getLiveState } from "./LiveTradingEngine";
+import { authorizeLiveOrderRisk, getLiveState } from "./LiveTradingEngine";
 import {
   explainWebullAuthFailure,
   getWebullConnection,
@@ -30,6 +30,10 @@ export interface WebullOrderInput {
   orderType?: "LIMIT" | "MARKET";
   limitPrice?: number;
   clientOrderId?: string;
+}
+
+export interface WebullLiveOrderInput extends WebullOrderInput {
+  riskAmount: number;
 }
 
 export interface WebullOrderResult {
@@ -148,13 +152,50 @@ export async function placeWebullPaperOrder(userId: string, input: WebullOrderIn
 }
 
 /**
+ * Close an externally recorded position only against the same environment
+ * (and, when available, account) used at entry. Closing is risk-reducing, so
+ * it does not require new-entry qualification, but it must never cross from
+ * a sandbox trade into a production account after a connection change.
+ */
+export async function placeWebullCloseOrder(
+  userId: string,
+  input: WebullOrderInput,
+  expectedEnvironment: "sandbox" | "production",
+  expectedAccountId?: string,
+): Promise<WebullOrderResult> {
+  const [status, connection] = await Promise.all([
+    getWebullStatus(userId),
+    getWebullConnection(userId),
+  ]);
+  const candidate = resolveActiveWebullCredential(connection);
+  if (!candidate) {
+    return { ok: false, environment: "unknown", message: "No Webull credentials available." };
+  }
+  if (candidate.mode !== expectedEnvironment) {
+    return {
+      ok: false,
+      environment: candidate.mode,
+      message: `Refused: the trade belongs to ${expectedEnvironment}, but the current Webull connection is ${candidate.mode}. Reconnect the original environment before closing.`,
+    };
+  }
+  if (expectedAccountId && status.saved?.accountId !== expectedAccountId) {
+    return {
+      ok: false,
+      environment: candidate.mode,
+      message: "Refused: the current Webull account differs from the account used for entry. Reconnect the original account before closing.",
+    };
+  }
+  return placeWebullOrder(userId, input);
+}
+
+/**
  * Live (funded-account) order placement — hard-requires the resolved
  * credential to be PRODUCTION, and requires every governance gate from
  * the Live stage (qualification passed, broker connected, kill switch
- * armed) before signing anything. Mirrors the same gate the Tradovate
- * live path already enforces in trading-tradovate.ts, applied to Webull.
+ * armed) before signing anything. Numeric per-trade, daily-loss, open-risk,
+ * and drawdown limits are checked again here so no route can bypass them.
  */
-export async function placeWebullLiveOrder(userId: string, input: WebullOrderInput): Promise<WebullOrderResult> {
+export async function placeWebullLiveOrder(userId: string, input: WebullLiveOrderInput): Promise<WebullOrderResult> {
   const connection = await getWebullConnection(userId);
   const candidate = resolveActiveWebullCredential(connection);
   if (!candidate) {
@@ -180,6 +221,14 @@ export async function placeWebullLiveOrder(userId: string, input: WebullOrderInp
       ok: false,
       environment: candidate.mode,
       message: "Live trading is blocked until ZILLION Prosper receives separate production certification.",
+    };
+  }
+  const risk = await authorizeLiveOrderRisk(userId, input.riskAmount);
+  if (!risk.authorized) {
+    return {
+      ok: false,
+      environment: candidate.mode,
+      message: `Refused by live numeric risk limits: ${risk.blockers.join(" ")}`,
     };
   }
   return placeWebullOrder(userId, input);

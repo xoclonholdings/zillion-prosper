@@ -1398,7 +1398,7 @@ function CloseDialog({
   );
 }
 
-function BacktestPanel({ report }: { report: BacktestReport }) {
+export function BacktestPanel({ report }: { report: BacktestReport }) {
   const tone =
     report.edge === "positive"
       ? "border-emerald-400/30 bg-emerald-400/[0.06] text-emerald-200"
@@ -1426,6 +1426,24 @@ function BacktestPanel({ report }: { report: BacktestReport }) {
         <BtStat label="Gross exp." value={`${report.grossExpectancyR}R`} />
         <BtStat label="Cost/trade" value={`${report.costPerTradeR}R`} />
       </div>
+      {report.validation && (
+        <div className="mt-3 rounded-md border border-white/10 bg-black/20 p-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold">
+            <span>Chronological holdout</span>
+            <span className="opacity-70">{report.validation.status.replace(/_/g, " ")}</span>
+          </div>
+          <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <BtStat label="OOS trades" value={String(report.validation.outOfSample.totalTrades)} />
+            <BtStat label="OOS expectancy" value={`${report.validation.outOfSample.expectancyR}R`} />
+            <BtStat label="OOS net" value={`${report.validation.outOfSample.netR}R`} />
+            <BtStat label="OOS max DD" value={`${report.validation.outOfSample.maxDrawdownR}R`} />
+          </div>
+          <p className="mt-2 text-[10.5px] leading-snug opacity-60">
+            Buy-and-hold context: {report.validation.buyAndHoldReturnPct}%. Ambiguous bars resolved stop-first: {report.validation.ambiguousBars}.
+            Parameter sensitivity is diagnostic, not optimization; at least 20 out-of-sample trades are required for positive status.
+          </p>
+        </div>
+      )}
       <p className="mt-2 text-[10.5px] opacity-60 leading-snug">
         Net of costs — {report.slippageBps}bps slippage/fill + {report.commissionR}R commission
         ({report.costPerTradeR}R per trade). Daily bars, so intraday-order effects aren't modeled.

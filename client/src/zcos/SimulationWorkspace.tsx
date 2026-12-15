@@ -3,6 +3,8 @@ import { Check, ChevronDown, ChevronUp, RefreshCw, ShieldCheck, X } from "lucide
 
 import type { SimulationSnapshot } from "@shared/simulation-types";
 import type { PaperTrade } from "@shared/trading-types";
+import type { BacktestReport } from "@shared/trading-training-types";
+import { BacktestPanel } from "@/components/trading/SandboxWorkspace";
 import { CapitalWorkspaceShell } from "./CapitalWorkspaceShell";
 
 type Proposal = {
@@ -49,6 +51,10 @@ export function SimulationWorkspace() {
   const [notice, setNotice] = useState<string | null>(null);
   const [startingBalance, setStartingBalance] = useState("10000");
   const [showDetails, setShowDetails] = useState(false);
+  const [backtestSymbol, setBacktestSymbol] = useState("");
+  const [backtest, setBacktest] = useState<BacktestReport | null>(null);
+  const [backtesting, setBacktesting] = useState(false);
+  const [backtestError, setBacktestError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -106,6 +112,29 @@ export function SimulationWorkspace() {
       setError(reason instanceof Error ? reason.message : "ZAR could not find a trade right now.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function runBacktest() {
+    const symbol = backtestSymbol.trim().toUpperCase();
+    if (!symbol) {
+      setBacktestError("Enter a symbol to backtest.");
+      return;
+    }
+    setBacktesting(true);
+    setBacktest(null);
+    setBacktestError(null);
+    try {
+      const body = await jsonRequest<{ report: BacktestReport }>("/api/trading/backtest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbol }),
+      });
+      setBacktest(body.report);
+    } catch (reason) {
+      setBacktestError(reason instanceof Error ? reason.message : "Backtest is unavailable.");
+    } finally {
+      setBacktesting(false);
     }
   }
 
@@ -250,6 +279,32 @@ export function SimulationWorkspace() {
                       <div className="mt-1 text-xs text-white/45">Entry {money(position.entry)} · Size {position.size}</div>
                     </div>
                   ))}
+                </div>
+
+                <div className="mt-5 border-t border-white/10 pt-5">
+                  <div className="text-sm font-semibold text-white/85">Backtest research</div>
+                  <p className="mt-1 text-xs leading-5 text-white/45">
+                    Historical Simulation with costs and chronological holdout diagnostics. It does not prove a live edge.
+                  </p>
+                  <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                    <input
+                      aria-label="Backtest symbol"
+                      value={backtestSymbol}
+                      onChange={(event) => setBacktestSymbol(event.target.value.toUpperCase())}
+                      placeholder="Symbol (e.g. AAPL)"
+                      className="min-h-[44px] min-w-0 flex-1 rounded-xl border border-white/10 bg-black/30 px-3 text-sm uppercase outline-none focus:border-cyan-300/40"
+                    />
+                    <button
+                      type="button"
+                      disabled={backtesting || !backtestSymbol.trim()}
+                      onClick={() => void runBacktest()}
+                      className="btn-touch min-h-[44px] rounded-xl bg-cyan-300/15 px-4 text-sm font-semibold text-cyan-100 disabled:opacity-50"
+                    >
+                      {backtesting ? "Backtesting…" : "Backtest 2y"}
+                    </button>
+                  </div>
+                  {backtestError && <p className="mt-2 text-xs leading-5 text-red-200">{backtestError}</p>}
+                  {backtest && <BacktestPanel report={backtest} />}
                 </div>
               </section>
             )}

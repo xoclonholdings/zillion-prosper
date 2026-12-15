@@ -8,6 +8,10 @@ import { TradingStore } from "../zcos/trading/TradingStore";
 import { getExternalPaperReport } from "../zcos/trading/ExternalPaperEngine";
 import { getPolymarketUsStatus } from "../zcos/trading/PolymarketUsBridge";
 import {
+  createLiveOrderApproval,
+  consumeLiveOrderApproval,
+} from "../zcos/trading/LiveOrderApproval";
+import {
   getWebullStatus,
   listWebullAccounts,
   listWebullOrders,
@@ -27,6 +31,37 @@ import {
   requireFields,
   findUserThesis,
 } from "./trading-route-helpers";
+
+function equityRiskAmount(entry: number, stop: number, size: number, declaredRisk: unknown): number {
+  const structuralRisk = Math.abs(entry - stop) * size;
+  const declared = toNumber(declaredRisk);
+  return Math.max(structuralRisk, declared > 0 ? declared : 0);
+}
+
+function webullApprovalPayload(input: {
+  accountId?: string;
+  thesisId?: unknown;
+  symbol: unknown;
+  direction: unknown;
+  entry: number;
+  stop: number;
+  target: number;
+  size: number;
+  riskAmount: number;
+}): Record<string, unknown> {
+  return {
+    accountId: input.accountId || null,
+    thesisId: input.thesisId ? String(input.thesisId) : null,
+    symbol: String(input.symbol).toUpperCase(),
+    direction: String(input.direction),
+    entry: input.entry,
+    stop: input.stop,
+    target: input.target,
+    size: input.size,
+    riskAmount: input.riskAmount,
+    orderType: "LIMIT",
+  };
+}
 
 /** Execution-adapter discovery plus the Webull execution bridge. */
 export function registerTradingWebullRoutes(app: Express): void {
@@ -125,6 +160,25 @@ export function registerTradingWebullRoutes(app: Express): void {
           status,
         });
       }
+      let approval;
+      if (status.mode === "production") {
+        const entry = toNumber(result.strategy.entry);
+        const stop = toNumber(result.strategy.stop);
+        const target = toNumber(result.strategy.target);
+        const size = toNumber(result.strategy.size, 1);
+        const riskAmount = equityRiskAmount(entry, stop, size, result.strategy.riskAmount);
+        approval = await createLiveOrderApproval(userId, "webull", webullApprovalPayload({
+          accountId: status.saved?.accountId,
+          thesisId: result.thesisId,
+          symbol: result.strategy.symbol,
+          direction: result.strategy.direction,
+          entry,
+          stop,
+          target,
+          size,
+          riskAmount,
+        }));
+      }
       res.json({
         action: result.strategy.direction === "long" ? "buy" : "sell",
         ...result.strategy,
@@ -133,6 +187,8 @@ export function registerTradingWebullRoutes(app: Express): void {
         marketData: result.marketData,
         signal: result.signal,
         recommendedSymbol: result.recommendedSymbol,
+        approvalToken: approval?.approvalToken,
+        approvalExpiresAt: approval?.expiresAt,
         status,
       });
     } catch (error: any) {
@@ -240,6 +296,7 @@ export function registerTradingWebullRoutes(app: Express): void {
       executionEnvironment: "external_paper",
       executionProvider: "webull",
       externalOrderId: order.orderId || order.clientOrderId,
+      externalAccountId: status.saved?.accountId,
       externalOrderStatus: order.ok ? "submitted" : "rejected",
       externalNote: order.message,
     });
@@ -283,12 +340,69 @@ export function registerTradingWebullRoutes(app: Express): void {
     ]);
     if (missing) return res.status(400).json({ error: `${missing} is required` });
 
+    const entry = toNumber(req.body.entry);
+    const stop = toNumber(req.body.stop);
+    const target = toNumber(req.body.target);
+    const size = toNumber(req.body.size);
+    const riskAmount = equityRiskAmount(entry, stop, size, req.body.riskAmount);
+    if (entry <= 0 || stop <= 0 || target <= 0 || size <= 0 || riskAmount <= 0) {
+      return res.status(400).json({ error: "Live orders require positive entry, stop, target, size, and structural risk." });
+    }
+
+    const thesis = await findUserThesis(userId, req.body.thesisId);
+    const authorization = await authorizePaperTrade({
+      userId,
+      thesis,
+      market: String(req.body.market),
+      assetClass: req.body.assetClass,
+      symbol: String(req.body.symbol),
+      direction: req.body.direction,
+      timeframe: req.body.timeframe,
+      setupName: req.body.setupName,
+      entry,
+      stop,
+      target,
+      size,
+      riskAmount,
+      entryReason: String(req.body.entryReason),
+      session: req.body.session ? String(req.body.session) : undefined,
+      newsContext: req.body.newsContext ? String(req.body.newsContext) : undefined,
+      correlationNotes: req.body.correlationNotes ? String(req.body.correlationNotes) : undefined,
+    });
+    if (!authorization.authorized) {
+      const errorDetail = classifyGovernanceError(authorization.decision.checklist);
+      return res.status(409).json({
+        error: zarErrorMessage(errorDetail, "Webull live order not authorized by governance layer"),
+        errorDetail,
+        authorization: authorization.decision,
+      });
+    }
+
+    const approval = await consumeLiveOrderApproval(
+      userId,
+      "webull",
+      req.body.approvalToken,
+      webullApprovalPayload({
+        accountId: status.saved?.accountId,
+        thesisId: req.body.thesisId,
+        symbol: req.body.symbol,
+        direction: req.body.direction,
+        entry,
+        stop,
+        target,
+        size,
+        riskAmount,
+      }),
+    );
+    if (!approval.approved) return res.status(403).json({ error: approval.error });
+
     const order = await placeWebullLiveOrder(userId, {
       symbol: String(req.body.symbol).toUpperCase(),
       side: req.body.direction === "short" ? "SELL" : "BUY",
-      quantity: toNumber(req.body.size) || 1,
+      quantity: size,
       orderType: "LIMIT",
-      limitPrice: toNumber(req.body.entry),
+      limitPrice: entry,
+      riskAmount,
     });
     if (!order.ok) {
       return res.status(403).json({
@@ -309,24 +423,27 @@ export function registerTradingWebullRoutes(app: Express): void {
       direction: req.body.direction,
       timeframe: req.body.timeframe,
       setupName: req.body.setupName || "Webull live order",
-      entry: toNumber(req.body.entry),
-      stop: toNumber(req.body.stop),
-      target: toNumber(req.body.target),
-      size: toNumber(req.body.size),
-      riskAmount: toNumber(req.body.riskAmount),
+      entry,
+      stop,
+      target,
+      size,
+      riskAmount,
       managementStyle: toManagementStyle(req.body.managementStyle),
       entryReason: String(req.body.entryReason),
       screenshots: toArray(req.body.screenshots),
       lessonsLearned: toArray(req.body.lessonsLearned),
       ruleViolations: toArray(req.body.ruleViolations),
+      authorizationDecisionId: authorization.decision.id,
+      authorizationDecision: authorization.decision.decision as AuthorizationDecision,
       executionMode: "live",
       executionEnvironment: "live",
       executionProvider: "webull",
       externalOrderId: order.orderId || order.clientOrderId,
+      externalAccountId: status.saved?.accountId,
       externalOrderStatus: order.ok ? "submitted" : "rejected",
       externalNote: order.message,
     });
 
-    res.json({ trade, webullOrder: order, status: await getWebullStatus(userId) });
+    res.json({ trade, webullOrder: order, authorization: authorization.decision, status: await getWebullStatus(userId) });
   });
 }

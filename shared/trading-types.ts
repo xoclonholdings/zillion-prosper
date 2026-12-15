@@ -209,6 +209,7 @@ export interface PaperTrade {
   executionEnvironment?: "simulation" | "external_paper" | "live";
   executionProvider?: "webull" | "tradovate" | "lucid" | "custom";
   externalOrderId?: string;
+  externalAccountId?: string;
   externalOrderStatus?: "staged" | "submitted" | "filled" | "rejected" | "cancelled";
 }
 
