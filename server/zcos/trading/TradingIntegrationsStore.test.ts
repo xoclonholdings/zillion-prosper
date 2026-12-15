@@ -1,7 +1,12 @@
 import { randomUUID } from "crypto";
-import { describe, expect, it } from "vitest";
+import fs from "fs/promises";
+import path from "path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { TradingIntegrationsStore } from "./TradingIntegrationsStore";
+import { HUB_DIR } from "../../utils/repoPaths";
+
+const encryptionKey = "test-integration-encryption-key-with-at-least-32-characters";
 
 /**
  * Regression test for the read-modify-write race: connect() reads the
@@ -17,6 +22,14 @@ function testUserId(): string {
 }
 
 describe("TradingIntegrationsStore concurrency", () => {
+  beforeEach(() => {
+    process.env.ZILLION_CREDENTIAL_ENCRYPTION_KEY = encryptionKey;
+  });
+
+  afterEach(() => {
+    delete process.env.ZILLION_CREDENTIAL_ENCRYPTION_KEY;
+  });
+
   it("two concurrent connect() calls for different providers both persist", async () => {
     const userId = testUserId();
     await Promise.all([
@@ -39,6 +52,25 @@ describe("TradingIntegrationsStore concurrency", () => {
     const polymarket = list.find((i) => i.provider === "polymarket");
     expect(webull?.hasCredential).toBe(true);
     expect(polymarket?.hasCredential).toBe(true);
+  });
+
+  it("encrypts credentials at rest and decrypts them only at the connection boundary", async () => {
+    const userId = testUserId();
+    await TradingIntegrationsStore.connect({
+      userId,
+      provider: "webull",
+      fields: { appKey: "public-key" },
+      secrets: { appSecret: "never-store-this-in-plaintext" },
+    });
+
+    const stored = await fs.readFile(
+      path.resolve(HUB_DIR, "trading", "integrations", `${userId}.json`),
+      "utf8",
+    );
+    expect(stored).toContain("zsec1.");
+    expect(stored).not.toContain("never-store-this-in-plaintext");
+    const connection = await TradingIntegrationsStore.getConnection(userId, "webull");
+    expect(connection?.secrets.appSecret).toBe("never-store-this-in-plaintext");
   });
 
   it("many concurrent connect() calls for the same provider don't drop the final field update", async () => {

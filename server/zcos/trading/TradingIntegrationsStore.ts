@@ -3,9 +3,15 @@ import path from "path";
 
 import { HUB_DIR } from "../../utils/repoPaths";
 import {
+  listTradingObjects,
   readTradingState,
+  writeTradingObject,
   writeTradingState,
 } from "./tradingPersistence";
+import {
+  decryptSecret,
+  encryptSecret,
+} from "../../services/security/SecretEncryption";
 import {
   INTEGRATION_PROVIDERS,
   integrationProviderInfo,
@@ -59,6 +65,22 @@ function keyFor(userId: string): string {
   return userId.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
+function secretContext(storageKey: string, provider: string, name: string): string {
+  return `integrations/${storageKey}/${provider}/${name}`;
+}
+
+function encryptRecords(storageKey: string, records: StoredIntegration[]): StoredIntegration[] {
+  return records.map((record) => ({
+    ...record,
+    secrets: Object.fromEntries(
+      Object.entries(record.secrets || {}).map(([name, value]) => [
+        name,
+        encryptSecret(value, secretContext(storageKey, record.provider, name)),
+      ]),
+    ),
+  }));
+}
+
 function fileFor(userId: string): string {
   return path.resolve(INTEGRATIONS_DIR, `${keyFor(userId)}.json`);
 }
@@ -108,11 +130,13 @@ async function readAll(userId: string): Promise<StoredIntegration[]> {
 }
 
 async function writeAll(userId: string, records: StoredIntegration[]): Promise<void> {
-  const wroteDb = await writeTradingState(INTEGRATIONS_SCOPE, keyFor(userId), records);
+  const storageKey = keyFor(userId);
+  const encrypted = encryptRecords(storageKey, records);
+  const wroteDb = await writeTradingState(INTEGRATIONS_SCOPE, storageKey, encrypted);
   if (wroteDb) return;
   // No database configured — keep the legacy JSON file working offline.
   await fs.mkdir(INTEGRATIONS_DIR, { recursive: true });
-  await fs.writeFile(fileFor(userId), JSON.stringify(records, null, 2), "utf8");
+  await fs.writeFile(fileFor(userId), JSON.stringify(encrypted, null, 2), "utf8");
 }
 
 function sanitize(record: StoredIntegration): TradingIntegration {
@@ -153,13 +177,19 @@ export const TradingIntegrationsStore = {
     const records = await readAll(userId);
     const record = records.find((r) => r.provider === provider);
     if (!record) return null;
+    const storageKey = keyFor(userId);
     return {
       provider: record.provider,
       label: record.label,
       status: record.status,
       baseUrl: record.baseUrl,
       fields: { ...(record.fields || {}) },
-      secrets: { ...(record.secrets || {}) },
+      secrets: Object.fromEntries(
+        Object.entries(record.secrets || {}).map(([name, value]) => [
+          name,
+          decryptSecret(value, secretContext(storageKey, record.provider, name)),
+        ]),
+      ),
     };
   },
 
@@ -286,6 +316,21 @@ export const TradingIntegrationsStore = {
     });
   },
 };
+
+/** Encrypts legacy plaintext integration secrets in place without exposing them. */
+export async function migrateStoredIntegrationCredentials(): Promise<number> {
+  const rows = await listTradingObjects<StoredIntegration[]>(INTEGRATIONS_SCOPE);
+  let migrated = 0;
+  for (const row of rows) {
+    if (!Array.isArray(row.data)) continue;
+    const encrypted = encryptRecords(row.key, row.data);
+    if (JSON.stringify(encrypted) === JSON.stringify(row.data)) continue;
+    const wroteDb = await writeTradingState(INTEGRATIONS_SCOPE, row.key, encrypted);
+    if (!wroteDb) await writeTradingObject(INTEGRATIONS_SCOPE, row.key, encrypted);
+    migrated += 1;
+  }
+  return migrated;
+}
 
 async function probeUrl(url: string): Promise<{ ok: boolean; message: string }> {
   const controller = new AbortController();

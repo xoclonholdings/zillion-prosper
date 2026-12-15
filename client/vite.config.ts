@@ -5,6 +5,7 @@ import { defineConfig } from "vite";
 
 export default defineConfig({
   root: path.resolve(import.meta.dirname),
+  envDir: path.resolve(import.meta.dirname, ".."),
   plugins: [react()],
   resolve: {
     alias: {

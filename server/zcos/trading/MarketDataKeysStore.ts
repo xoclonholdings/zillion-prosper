@@ -1,3 +1,4 @@
+import { decryptSecret, encryptSecret } from "../../services/security/SecretEncryption";
 import { readTradingObject, writeTradingObject } from "./tradingPersistence";
 
 /**
@@ -38,6 +39,19 @@ async function readStored(): Promise<StoredMarketDataKeys> {
   return data && typeof data === "object" ? data : {};
 }
 
+function keyContext(vendor: MarketDataVendor): string {
+  return `market-data/${vendor}`;
+}
+
+function encryptKeys(keys: StoredMarketDataKeys): StoredMarketDataKeys {
+  const encrypted: StoredMarketDataKeys = {};
+  for (const vendor of Object.keys(ENV_VAR) as MarketDataVendor[]) {
+    const value = keys[vendor];
+    if (typeof value === "string" && value) encrypted[vendor] = encryptSecret(value, keyContext(vendor));
+  }
+  return encrypted;
+}
+
 /** Save keys. Only non-empty values overwrite; blank leaves the key as-is. */
 export async function saveMarketDataKeys(input: Partial<StoredMarketDataKeys>): Promise<void> {
   const current = await readStored();
@@ -46,14 +60,14 @@ export async function saveMarketDataKeys(input: Partial<StoredMarketDataKeys>): 
     const value = input[vendor];
     if (typeof value === "string" && value.trim()) next[vendor] = value.trim();
   }
-  await writeTradingObject(SCOPE, KEY, next);
+  await writeTradingObject(SCOPE, KEY, encryptKeys(next));
 }
 
 /** Clear one vendor's saved key (falls back to env after this). */
 export async function clearMarketDataKey(vendor: MarketDataVendor): Promise<void> {
   const current = await readStored();
   delete current[vendor];
-  await writeTradingObject(SCOPE, KEY, current);
+  await writeTradingObject(SCOPE, KEY, encryptKeys(current));
 }
 
 /**
@@ -63,7 +77,7 @@ export async function clearMarketDataKey(vendor: MarketDataVendor): Promise<void
 export async function resolveMarketDataKey(vendor: MarketDataVendor): Promise<string | undefined> {
   const stored = await readStored();
   const saved = stored[vendor];
-  if (typeof saved === "string" && saved.trim()) return saved.trim();
+  if (typeof saved === "string" && saved.trim()) return decryptSecret(saved.trim(), keyContext(vendor));
   const fromEnv = process.env[ENV_VAR[vendor]];
   return fromEnv && fromEnv.trim() ? fromEnv.trim() : undefined;
 }
@@ -84,4 +98,13 @@ export async function marketDataKeyStatus(): Promise<
     }
     return { vendor, label: VENDOR_LABELS[vendor], configured: false, source: null };
   });
+}
+
+/** Encrypts legacy plaintext market-data keys in place. */
+export async function migrateStoredMarketDataKeys(): Promise<boolean> {
+  const stored = await readStored();
+  const encrypted = encryptKeys(stored);
+  if (JSON.stringify(encrypted) === JSON.stringify(stored)) return false;
+  await writeTradingObject(SCOPE, KEY, encrypted);
+  return true;
 }

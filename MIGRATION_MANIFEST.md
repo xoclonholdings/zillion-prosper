@@ -29,6 +29,8 @@ gateway, shared model/search/knowledge services, and approval authority.
 - `budget_state` is authoritative in the Prosper PostgreSQL database.
 - `capital_migration_batches` records migration identity, source commit,
   counts, checksum, actor, and outcome.
+- `auth_grant_nonces` records consumed launch/capability grants for
+  cross-instance replay protection; it contains no reusable session token.
 - JSON storage is a local-development fallback only.
 - Owner IDs, timestamps, provider labels, and history must be preserved.
 
