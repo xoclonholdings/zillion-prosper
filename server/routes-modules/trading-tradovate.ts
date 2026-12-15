@@ -6,6 +6,11 @@ import { authorizeLiveOrderRisk, getLiveState } from "../zcos/trading/LiveTradin
 import { consumeLiveOrderApproval } from "../zcos/trading/LiveOrderApproval";
 import { authorizePaperTrade } from "../zcos/trading/TradingGovernanceEngine";
 import { TradingStore } from "../zcos/trading/TradingStore";
+import {
+  executeExternalOrder,
+  ensureExternalOrderTrade,
+  ExternalOrderConflictError,
+} from "../zcos/trading/ExternalOrderLifecycle";
 import { classifyGovernanceError } from "../services/ErrorContract";
 import { zarErrorMessage } from "../../shared/error-contract";
 import {
@@ -143,37 +148,66 @@ export function registerTradingTradovateRoutes(app: Express): void {
       });
     }
 
-    if (status.environment === "live") {
-      const risk = await authorizeLiveOrderRisk(userId, toNumber(b.riskAmount));
-      if (!risk.authorized) {
-        return res.status(403).json({
-          error: `Live order blocked by numeric risk limits: ${risk.blockers.join(" ")}`,
-          risk: risk.snapshot,
-        });
-      }
-      const approval = await consumeLiveOrderApproval(
+    const approvalPayload = tradovateApprovalPayload(b);
+    let execution;
+    try {
+      execution = await executeExternalOrder({
         userId,
-        "tradovate",
-        b.approvalToken,
-        tradovateApprovalPayload(b),
-      );
-      if (!approval.approved) return res.status(403).json({ error: approval.error });
+        provider: "tradovate",
+        environment: status.environment,
+        accountId: String(b.accountId),
+        intentId: String(b.orderIntentId || req.get("Idempotency-Key") || ""),
+        request: { ...approvalPayload, entryReason: String(b.entryReason) },
+      }, async (clientOrderId) => {
+        if (status.environment === "live") {
+          const risk = await authorizeLiveOrderRisk(userId, toNumber(b.riskAmount));
+          if (!risk.authorized) {
+            return {
+              outcome: "rejected" as const,
+              message: `Live order blocked by numeric risk limits: ${risk.blockers.join(" ")}`,
+            };
+          }
+          const approval = await consumeLiveOrderApproval(
+            userId,
+            "tradovate",
+            b.approvalToken,
+            approvalPayload,
+          );
+          if (!approval.approved) return { outcome: "rejected" as const, message: approval.error };
+        }
+        const result = await placeTradovateOrder(userId, {
+          accountId: toNumber(b.accountId),
+          accountSpec: String(b.accountSpec),
+          action: b.action === "Sell" ? "Sell" : "Buy",
+          symbol: String(b.symbol),
+          orderQty: toNumber(b.orderQty),
+          orderType: b.orderType === "Limit" ? "Limit" : "Market",
+          price: b.price === undefined ? undefined : toNumber(b.price),
+          clientOrderId,
+        });
+        if ("error" in result) return { outcome: result.outcome, message: result.error };
+        return {
+          outcome: "accepted" as const,
+          brokerOrderId: String(result.orderId),
+          message: `Tradovate accepted the order (id ${result.orderId}).`,
+        };
+      });
+    } catch (error: any) {
+      return res.status(error instanceof ExternalOrderConflictError ? 409 : 400).json({ error: error?.message || "Invalid order intent." });
     }
 
-    const result = await placeTradovateOrder(userId, {
-      accountId: toNumber(b.accountId),
-      accountSpec: String(b.accountSpec),
-      action: b.action === "Sell" ? "Sell" : "Buy",
-      symbol: String(b.symbol),
-      orderQty: toNumber(b.orderQty),
-      orderType: b.orderType === "Limit" ? "Limit" : "Market",
-      price: b.price === undefined ? undefined : toNumber(b.price),
-    });
-    if ("error" in result) {
-      return res.status(502).json({ error: `Tradovate did not accept the order: ${result.error}` });
+    const intent = execution.intent;
+    if (intent.status === "submitting") {
+      return res.status(202).json({ orderIntent: intent, message: "Submission is already in progress. Refresh or reconcile; do not create a new intent." });
+    }
+    if (intent.status === "unknown") {
+      return res.status(409).json({ error: intent.message, orderIntent: intent, reconciliationRequired: true });
+    }
+    if (intent.status === "rejected" || intent.status === "cancelled") {
+      return res.status(502).json({ error: `Tradovate did not accept the order: ${intent.message}`, orderIntent: intent });
     }
 
-    const trade = await TradingStore.openPaperTrade({
+    const linked = await ensureExternalOrderTrade(userId, "tradovate", intent.id, () => TradingStore.openPaperTrade({
       userId,
       thesisId: b.thesisId,
       market: String(b.market),
@@ -197,12 +231,24 @@ export function registerTradingTradovateRoutes(app: Express): void {
       executionMode: status.environment === "live" ? "live" : "external_paper",
       executionEnvironment: status.environment === "live" ? "live" : "external_paper",
       executionProvider: "tradovate",
-      externalOrderId: String(result.orderId),
+      externalOrderIntentId: intent.id,
+      externalOrderId: intent.brokerOrderId || intent.clientOrderId,
       externalAccountId: String(b.accountId),
-      externalOrderStatus: "submitted",
-      externalNote: `Tradovate accepted the order (id ${result.orderId}).`,
-    });
+      externalOrderStatus: intent.status,
+      externalNote: intent.message,
+    }));
+    if (linked.pending || !linked.trade) {
+      return res.status(202).json({ orderIntent: intent, message: "The order is accepted and its internal trade link is being completed. Retry this same intent." });
+    }
+    const trade = linked.trade;
 
-    res.json({ trade, orderId: result.orderId, environment: status.environment, authorization: authorization.decision });
+    res.json({
+      trade,
+      orderId: intent.brokerOrderId,
+      orderIntent: { ...intent, tradeId: trade.id },
+      replayed: execution.replayed,
+      environment: status.environment,
+      authorization: authorization.decision,
+    });
   });
 }

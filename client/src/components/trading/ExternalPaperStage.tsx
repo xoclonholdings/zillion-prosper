@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 
 import type { ExternalPaperReport, TradingSignal } from "@shared/trading-training-types";
 import type { PaperTrade } from "@shared/trading-types";
@@ -81,6 +81,7 @@ export default function ExternalPaperStage() {
   const [proposalSummary, setProposalSummary] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const orderIntent = useRef<{ fingerprint: string; id: string } | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -235,11 +236,16 @@ export default function ExternalPaperStage() {
     setError(null);
     setNotice(null);
     try {
+      const fingerprint = JSON.stringify(orderForm);
+      if (orderIntent.current?.fingerprint !== fingerprint) {
+        orderIntent.current = { fingerprint, id: crypto.randomUUID() };
+      }
+      const orderIntentId = orderIntent.current.id;
       const res = await fetch("/api/trading/webull/paper-orders", {
         method: "POST",
         credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(orderForm),
+        headers: { "Content-Type": "application/json", "Idempotency-Key": orderIntentId },
+        body: JSON.stringify({ ...orderForm, orderIntentId }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body?.error || `HTTP ${res.status}`);
@@ -257,6 +263,7 @@ export default function ExternalPaperStage() {
       }));
       setProposalSignal(null);
       setProposalSummary(null);
+      orderIntent.current = null;
       await refresh();
     } catch (err: any) {
       setError(err?.message || "Could not stage Webull paper order");

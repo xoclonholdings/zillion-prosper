@@ -156,6 +156,36 @@ export interface TradeThesis {
 
 export type PaperTradeStatus = "open" | "closed" | "cancelled";
 export type PaperTradeManagementStyle = "bracket" | "stop_only" | "target_only" | "manual";
+export type ExternalOrderProvider = "webull" | "tradovate";
+export type ExternalOrderStatus =
+  | "staged"
+  | "submitting"
+  | "submitted"
+  | "partially_filled"
+  | "filled"
+  | "rejected"
+  | "cancelled"
+  | "unknown";
+
+export interface ExternalOrderIntent {
+  id: string;
+  userId: string;
+  provider: ExternalOrderProvider;
+  environment: "sandbox" | "production" | "demo" | "live";
+  accountId?: string;
+  clientOrderId: string;
+  requestHash: string;
+  request: Record<string, unknown>;
+  status: ExternalOrderStatus;
+  message: string;
+  createdAt: string;
+  updatedAt: string;
+  submittedAt?: string;
+  brokerOrderId?: string;
+  tradeId?: string;
+  lastReconciledAt?: string;
+  reconciliationIssue?: "broker_order_not_found" | "unrecognized_broker_status";
+}
 
 export interface TradeReviewReport {
   id: string;
@@ -208,9 +238,10 @@ export interface PaperTrade {
   executionMode?: "internal" | "external_paper" | "live";
   executionEnvironment?: "simulation" | "external_paper" | "live";
   executionProvider?: "webull" | "tradovate" | "lucid" | "custom";
+  externalOrderIntentId?: string;
   externalOrderId?: string;
   externalAccountId?: string;
-  externalOrderStatus?: "staged" | "submitted" | "filled" | "rejected" | "cancelled";
+  externalOrderStatus?: ExternalOrderStatus;
 }
 
 export interface TradingPatternAnalytics {

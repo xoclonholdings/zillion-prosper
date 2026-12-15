@@ -34,6 +34,7 @@ type PaperGovernancePatch = {
 
 interface CloseTarget {
   trade: PaperTrade;
+  intentId: string;
   exitPrice: string;
   exitReason: string;
   lessons: string;
@@ -424,6 +425,7 @@ export default function SandboxWorkspace() {
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          orderIntentId: closeTarget.intentId,
           exitPrice: num(closeTarget.exitPrice),
           exitReason: closeTarget.exitReason.trim() || undefined,
           lessonsLearned: closeTarget.lessons
@@ -432,12 +434,12 @@ export default function SandboxWorkspace() {
             .filter(Boolean),
         }),
       });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(responseError(body, `HTTP ${res.status}`));
-      }
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(responseError(body, `HTTP ${res.status}`));
       setCloseTarget(null);
-      setNotice(`Trade closed. Journaled to your review.`);
+      setNotice(res.status === 202
+        ? "Exit submitted. The trade stays open until the broker confirms the fill; reconcile and resume the same close intent."
+        : "Trade closed. Journaled to your review.");
       await refresh();
     } catch (err: any) {
       setError(err?.message || "Could not close the trade.");
@@ -659,6 +661,7 @@ export default function SandboxWorkspace() {
               onClose={() =>
                 setCloseTarget({
                   trade: t,
+                  intentId: crypto.randomUUID(),
                   exitPrice: "",
                   exitReason: "",
                   lessons: "",

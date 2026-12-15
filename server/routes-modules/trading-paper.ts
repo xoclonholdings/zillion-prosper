@@ -10,6 +10,11 @@ import { authorizePaperTrade, governanceReview } from "../zcos/trading/TradingGo
 import { TradingStore } from "../zcos/trading/TradingStore";
 import { resolveOpenPaperTrades } from "../zcos/trading/TradeAutoResolver";
 import { placeWebullCloseOrder } from "../zcos/trading/WebullBridge";
+import {
+  executeExternalOrder,
+  linkExternalOrderTrade,
+  ExternalOrderConflictError,
+} from "../zcos/trading/ExternalOrderLifecycle";
 import { classifyGovernanceError } from "../services/ErrorContract";
 import { zarErrorMessage } from "../../shared/error-contract";
 import {
@@ -160,31 +165,89 @@ export function registerTradingPaperRoutes(app: Express): void {
     const existing = trades.find((candidate) => candidate.id === req.params.id);
     if (!existing) return res.status(404).json({ error: "Paper trade not found" });
 
-    // Submit the external exit first. A rejected or environment-mismatched
-    // broker exit must not be recorded as a successfully closed trade.
+    // Submit an external exit through its own durable intent. Broker
+    // acceptance is not a fill: the internal trade stays open until exact-id
+    // reconciliation confirms the exit filled and the same intent is resumed.
     let webullOrder;
     if (
       existing.status === "open" &&
       existing.executionProvider === "webull" &&
-      ["submitted", "filled"].includes(existing.externalOrderStatus || "")
+      ["submitted", "partially_filled", "filled"].includes(existing.externalOrderStatus || "")
     ) {
       const expectedEnvironment =
         existing.executionEnvironment === "external_paper" || existing.executionMode === "external_paper"
           ? "sandbox"
           : "production";
-      webullOrder = await placeWebullCloseOrder(userId, {
-        symbol: existing.symbol,
-        side: existing.direction === "short" ? "BUY" : "SELL",
-        quantity: existing.size || 1,
-        orderType: "LIMIT",
-        limitPrice: toNumber(req.body.exitPrice),
-      }, expectedEnvironment, existing.externalAccountId);
-      if (!webullOrder.ok) {
-        return res.status(409).json({
-          error: `The trade remains open because the broker exit was not accepted: ${webullOrder.message}`,
+      let execution;
+      try {
+        execution = await executeExternalOrder({
+          userId,
+          provider: "webull",
+          environment: expectedEnvironment,
+          accountId: existing.externalAccountId,
+          intentId: String(req.body.orderIntentId || req.get("Idempotency-Key") || ""),
+          request: {
+            kind: "webull_close",
+            tradeId: existing.id,
+            symbol: existing.symbol,
+            direction: existing.direction,
+            quantity: existing.size || 1,
+            exitPrice: toNumber(req.body.exitPrice),
+            exitReason: req.body.exitReason ? String(req.body.exitReason) : null,
+            lessonsLearned: toArray(req.body.lessonsLearned),
+            ruleViolations: toArray(req.body.ruleViolations),
+          },
+        }, async (clientOrderId) => {
+          const order = await placeWebullCloseOrder(userId, {
+            symbol: existing.symbol,
+            side: existing.direction === "short" ? "BUY" : "SELL",
+            quantity: existing.size || 1,
+            orderType: "LIMIT",
+            limitPrice: toNumber(req.body.exitPrice),
+            clientOrderId,
+          }, expectedEnvironment, existing.externalAccountId);
+          return {
+            outcome: order.outcome || (order.ok ? "accepted" : "rejected"),
+            brokerOrderId: order.orderId || order.clientOrderId,
+            message: order.message,
+          };
+        });
+      } catch (error: any) {
+        return res.status(error instanceof ExternalOrderConflictError ? 409 : 400).json({ error: error?.message || "Invalid exit intent." });
+      }
+      const intent = execution.intent;
+      webullOrder = {
+        ok: ["submitted", "partially_filled", "filled"].includes(intent.status),
+        outcome: ["submitted", "partially_filled", "filled"].includes(intent.status)
+          ? "accepted"
+          : ["rejected", "cancelled"].includes(intent.status)
+            ? "rejected"
+            : "unknown",
+        orderId: intent.brokerOrderId,
+        clientOrderId: intent.clientOrderId,
+        environment: intent.environment,
+        message: intent.message,
+      };
+      if (["submitting", "submitted", "partially_filled"].includes(intent.status)) {
+        if (intent.status !== "submitting") await linkExternalOrderTrade(userId, "webull", intent.id, existing.id);
+        return res.status(202).json({
+          trade: existing,
           webullOrder,
+          orderIntent: { ...intent, tradeId: existing.id },
+          message: intent.status === "submitting"
+            ? "Exit submission is already in progress. Reconcile or retry this same close intent; do not create a replacement."
+            : "The broker accepted the exit, but the trade remains open until the exit is confirmed filled. Reconcile and resume this same close intent.",
         });
       }
+      if (intent.status !== "filled") {
+        return res.status(409).json({
+          error: `The trade remains open because the broker exit is not confirmed filled: ${intent.message}`,
+          webullOrder,
+          orderIntent: intent,
+          reconciliationRequired: intent.status === "unknown" || intent.status === "submitting",
+        });
+      }
+      await linkExternalOrderTrade(userId, "webull", intent.id, existing.id);
     }
 
     const trade = await TradingStore.closePaperTrade({

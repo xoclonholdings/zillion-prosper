@@ -1,4 +1,5 @@
 import type { Express } from "express";
+import { randomUUID } from "crypto";
 
 import { isAuthenticated } from "../localAuth";
 import {
@@ -68,7 +69,7 @@ export function registerTradingStagesRoutes(app: Express): void {
     }
     try {
       const approval = await createLiveOrderApproval(userIdFrom(req), provider, order);
-      res.json(approval);
+      res.json({ ...approval, orderIntentId: randomUUID() });
     } catch (error: any) {
       res.status(400).json({ error: error?.message || "Could not prepare the order approval." });
     }

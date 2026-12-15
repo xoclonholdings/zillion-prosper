@@ -1,4 +1,5 @@
 import type { Express } from "express";
+import { randomUUID } from "crypto";
 
 import { isAuthenticated } from "../localAuth";
 import type { AuthorizationDecision } from "../../shared/trading-types";
@@ -21,6 +22,11 @@ import {
   saveWebullCredentials,
   testWebullConnection,
 } from "../zcos/trading/WebullBridge";
+import {
+  executeExternalOrder,
+  ensureExternalOrderTrade,
+  ExternalOrderConflictError,
+} from "../zcos/trading/ExternalOrderLifecycle";
 import { classifyGovernanceError } from "../services/ErrorContract";
 import { zarErrorMessage } from "../../shared/error-contract";
 import {
@@ -189,6 +195,7 @@ export function registerTradingWebullRoutes(app: Express): void {
         recommendedSymbol: result.recommendedSymbol,
         approvalToken: approval?.approvalToken,
         approvalExpiresAt: approval?.expiresAt,
+        orderIntentId: randomUUID(),
         status,
       });
     } catch (error: any) {
@@ -252,26 +259,63 @@ export function registerTradingWebullRoutes(app: Express): void {
       });
     }
 
-    // Place the REAL order on Webull's SANDBOX account — a trade is only
-    // logged with the platform's actual response; a rejection is
-    // surfaced, never staged. placeWebullPaperOrder refuses outright if
-    // this connection resolves to production, so "paper trading" can
-    // never accidentally execute on the funded account.
-    const order = await placeWebullPaperOrder(userId, {
+    const orderRequest = {
+      thesisId: req.body.thesisId ? String(req.body.thesisId) : null,
+      market: String(req.body.market),
+      assetClass: String(req.body.assetClass),
       symbol: String(req.body.symbol).toUpperCase(),
-      side: req.body.direction === "short" ? "SELL" : "BUY",
-      quantity: toNumber(req.body.size) || 1,
-      orderType: "LIMIT",
-      limitPrice: toNumber(req.body.entry),
-    });
-    if (!order.ok) {
-      return res.status(502).json({
-        error: `Webull did not accept the order: ${order.message}`,
-        webullOrder: order,
+      direction: String(req.body.direction),
+      timeframe: req.body.timeframe ? String(req.body.timeframe) : null,
+      entry: toNumber(req.body.entry),
+      stop: toNumber(req.body.stop),
+      target: toNumber(req.body.target),
+      size: toNumber(req.body.size),
+      riskAmount: toNumber(req.body.riskAmount),
+      entryReason: String(req.body.entryReason),
+    };
+    let execution;
+    try {
+      execution = await executeExternalOrder({
+        userId,
+        provider: "webull",
+        environment: "sandbox",
+        accountId: status.saved?.accountId,
+        intentId: String(req.body.orderIntentId || req.get("Idempotency-Key") || ""),
+        request: orderRequest,
+      }, async (clientOrderId) => {
+        // This still places a real SANDBOX order. The environment guard and
+        // governance checks remain in place; the durable intent only prevents
+        // a retry from placing the same instruction twice.
+        const order = await placeWebullPaperOrder(userId, {
+          symbol: orderRequest.symbol,
+          side: orderRequest.direction === "short" ? "SELL" : "BUY",
+          quantity: orderRequest.size || 1,
+          orderType: "LIMIT",
+          limitPrice: orderRequest.entry,
+          clientOrderId,
+        });
+        return {
+          outcome: order.outcome || (order.ok ? "accepted" : "rejected"),
+          brokerOrderId: order.orderId || order.clientOrderId,
+          message: order.message,
+        };
       });
+    } catch (error: any) {
+      return res.status(error instanceof ExternalOrderConflictError ? 409 : 400).json({ error: error?.message || "Invalid order intent." });
     }
 
-    const trade = await TradingStore.openPaperTrade({
+    const intent = execution.intent;
+    if (intent.status === "submitting") {
+      return res.status(202).json({ orderIntent: intent, message: "Submission is already in progress. Refresh or reconcile; do not create a new intent." });
+    }
+    if (intent.status === "unknown") {
+      return res.status(409).json({ error: intent.message, orderIntent: intent, reconciliationRequired: true });
+    }
+    if (intent.status === "rejected" || intent.status === "cancelled") {
+      return res.status(502).json({ error: `Webull did not accept the order: ${intent.message}`, orderIntent: intent });
+    }
+
+    const linked = await ensureExternalOrderTrade(userId, "webull", intent.id, () => TradingStore.openPaperTrade({
       userId,
       thesisId: req.body.thesisId,
       market: String(req.body.market),
@@ -295,15 +339,29 @@ export function registerTradingWebullRoutes(app: Express): void {
       executionMode: "external_paper",
       executionEnvironment: "external_paper",
       executionProvider: "webull",
-      externalOrderId: order.orderId || order.clientOrderId,
+      externalOrderIntentId: intent.id,
+      externalOrderId: intent.brokerOrderId || intent.clientOrderId,
       externalAccountId: status.saved?.accountId,
-      externalOrderStatus: order.ok ? "submitted" : "rejected",
-      externalNote: order.message,
-    });
+      externalOrderStatus: intent.status,
+      externalNote: intent.message,
+    }));
+    if (linked.pending || !linked.trade) {
+      return res.status(202).json({ orderIntent: intent, message: "The order is accepted and its internal trade link is being completed. Retry this same intent." });
+    }
+    const trade = linked.trade;
 
     res.json({
       trade,
-      webullOrder: order,
+      webullOrder: {
+        ok: true,
+        outcome: "accepted",
+        orderId: intent.brokerOrderId,
+        clientOrderId: intent.clientOrderId,
+        environment: intent.environment,
+        message: intent.message,
+      },
+      orderIntent: { ...intent, tradeId: trade.id },
+      replayed: execution.replayed,
       authorization: authorization.decision,
       status: await getWebullStatus(userId),
       report: await getExternalPaperReport(userId),
@@ -378,43 +436,71 @@ export function registerTradingWebullRoutes(app: Express): void {
       });
     }
 
-    const approval = await consumeLiveOrderApproval(
-      userId,
-      "webull",
-      req.body.approvalToken,
-      webullApprovalPayload({
-        accountId: status.saved?.accountId,
-        thesisId: req.body.thesisId,
-        symbol: req.body.symbol,
-        direction: req.body.direction,
-        entry,
-        stop,
-        target,
-        size,
-        riskAmount,
-      }),
-    );
-    if (!approval.approved) return res.status(403).json({ error: approval.error });
-
-    const order = await placeWebullLiveOrder(userId, {
-      symbol: String(req.body.symbol).toUpperCase(),
-      side: req.body.direction === "short" ? "SELL" : "BUY",
-      quantity: size,
-      orderType: "LIMIT",
-      limitPrice: entry,
+    const approvalPayload = webullApprovalPayload({
+      accountId: status.saved?.accountId,
+      thesisId: req.body.thesisId,
+      symbol: req.body.symbol,
+      direction: req.body.direction,
+      entry,
+      stop,
+      target,
+      size,
       riskAmount,
     });
-    if (!order.ok) {
-      return res.status(403).json({
-        error: `Webull did not accept the live order: ${order.message}`,
-        webullOrder: order,
+    let execution;
+    try {
+      execution = await executeExternalOrder({
+        userId,
+        provider: "webull",
+        environment: "production",
+        accountId: status.saved?.accountId,
+        intentId: String(req.body.orderIntentId || req.get("Idempotency-Key") || ""),
+        request: {
+          ...approvalPayload,
+          market: String(req.body.market),
+          assetClass: String(req.body.assetClass),
+          timeframe: req.body.timeframe ? String(req.body.timeframe) : null,
+          entryReason: String(req.body.entryReason),
+        },
+      }, async (clientOrderId) => {
+        const approval = await consumeLiveOrderApproval(
+          userId,
+          "webull",
+          req.body.approvalToken,
+          approvalPayload,
+        );
+        if (!approval.approved) return { outcome: "rejected" as const, message: approval.error };
+        const order = await placeWebullLiveOrder(userId, {
+          symbol: String(req.body.symbol).toUpperCase(),
+          side: req.body.direction === "short" ? "SELL" : "BUY",
+          quantity: size,
+          orderType: "LIMIT",
+          limitPrice: entry,
+          riskAmount,
+          clientOrderId,
+        });
+        return {
+          outcome: order.outcome || (order.ok ? "accepted" : "rejected"),
+          brokerOrderId: order.orderId || order.clientOrderId,
+          message: order.message,
+        };
       });
+    } catch (error: any) {
+      return res.status(error instanceof ExternalOrderConflictError ? 409 : 400).json({ error: error?.message || "Invalid order intent." });
     }
 
-    // A live trade gets the same permanent, reviewable record every
-    // other trade does — governance and audit don't stop once ZAR is
-    // trading the real account.
-    const trade = await TradingStore.openPaperTrade({
+    const intent = execution.intent;
+    if (intent.status === "submitting") {
+      return res.status(202).json({ orderIntent: intent, message: "Submission is already in progress. Refresh or reconcile; do not create a new intent." });
+    }
+    if (intent.status === "unknown") {
+      return res.status(409).json({ error: intent.message, orderIntent: intent, reconciliationRequired: true });
+    }
+    if (intent.status === "rejected" || intent.status === "cancelled") {
+      return res.status(403).json({ error: `Webull did not accept the live order: ${intent.message}`, orderIntent: intent });
+    }
+
+    const linked = await ensureExternalOrderTrade(userId, "webull", intent.id, () => TradingStore.openPaperTrade({
       userId,
       thesisId: req.body.thesisId,
       market: String(req.body.market),
@@ -438,12 +524,31 @@ export function registerTradingWebullRoutes(app: Express): void {
       executionMode: "live",
       executionEnvironment: "live",
       executionProvider: "webull",
-      externalOrderId: order.orderId || order.clientOrderId,
+      externalOrderIntentId: intent.id,
+      externalOrderId: intent.brokerOrderId || intent.clientOrderId,
       externalAccountId: status.saved?.accountId,
-      externalOrderStatus: order.ok ? "submitted" : "rejected",
-      externalNote: order.message,
-    });
+      externalOrderStatus: intent.status,
+      externalNote: intent.message,
+    }));
+    if (linked.pending || !linked.trade) {
+      return res.status(202).json({ orderIntent: intent, message: "The order is accepted and its internal trade link is being completed. Retry this same intent." });
+    }
+    const trade = linked.trade;
 
-    res.json({ trade, webullOrder: order, authorization: authorization.decision, status: await getWebullStatus(userId) });
+    res.json({
+      trade,
+      webullOrder: {
+        ok: true,
+        outcome: "accepted",
+        orderId: intent.brokerOrderId,
+        clientOrderId: intent.clientOrderId,
+        environment: intent.environment,
+        message: intent.message,
+      },
+      orderIntent: { ...intent, tradeId: trade.id },
+      replayed: execution.replayed,
+      authorization: authorization.decision,
+      status: await getWebullStatus(userId),
+    });
   });
 }

@@ -123,9 +123,9 @@ async function authed<T>(
   userId: string,
   path: string,
   init?: RequestInit,
-): Promise<{ data: T } | { error: string }> {
+): Promise<{ data: T } | { error: string; outcome: "rejected" | "unknown" }> {
   const auth = await getAccessToken(userId);
-  if ("error" in auth) return { error: auth.error };
+  if ("error" in auth) return { error: auth.error, outcome: "rejected" };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12_000);
   try {
@@ -139,10 +139,15 @@ async function authed<T>(
       },
     });
     const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) return { error: data?.errorText || `Tradovate HTTP ${res.status}.` };
+    if (!res.ok) {
+      return {
+        error: data?.errorText || `Tradovate HTTP ${res.status}.`,
+        outcome: res.status === 408 || res.status === 409 || res.status >= 500 ? "unknown" : "rejected",
+      };
+    }
     return { data: data as T };
   } catch (err: any) {
-    return { error: `Tradovate request failed: ${err?.message || "unknown"}.` };
+    return { error: `Tradovate request failed: ${err?.message || "unknown"}.`, outcome: "unknown" };
   } finally {
     clearTimeout(timer);
   }
@@ -196,12 +201,14 @@ export interface PlaceOrderInput {
   orderQty: number;
   orderType: "Market" | "Limit";
   price?: number;
+  /** Reconciliation label only; Tradovate does not deduplicate repeated IDs. */
+  clientOrderId?: string;
 }
 
 export async function placeTradovateOrder(
   userId: string,
   input: PlaceOrderInput,
-): Promise<{ orderId: number } | { error: string }> {
+): Promise<{ orderId: number; outcome: "accepted" } | { error: string; outcome: "rejected" | "unknown" }> {
   const payload: Record<string, unknown> = {
     accountId: input.accountId,
     accountSpec: input.accountSpec,
@@ -212,15 +219,39 @@ export async function placeTradovateOrder(
     isAutomated: true,
   };
   if (input.orderType === "Limit" && typeof input.price === "number") payload.price = input.price;
+  if (input.clientOrderId) payload.clOrdId = input.clientOrderId;
 
   const result = await authed<any>(userId, "/order/placeorder", {
     method: "POST",
     body: JSON.stringify(payload),
   });
-  if ("error" in result) return { error: result.error };
-  if (result.data?.orderId) return { orderId: result.data.orderId };
-  if (result.data?.failureReason) return { error: `${result.data.failureReason}: ${result.data.failureText || ""}`.trim() };
-  return { error: "Tradovate did not return an order id." };
+  if ("error" in result) return { error: result.error, outcome: result.outcome };
+  if (result.data?.orderId) return { orderId: result.data.orderId, outcome: "accepted" };
+  if (result.data?.failureReason) {
+    return {
+      error: `${result.data.failureReason}: ${result.data.failureText || ""}`.trim(),
+      outcome: "rejected",
+    };
+  }
+  return {
+    error: "Tradovate returned success without an order id. The outcome is unknown; reconcile before any retry.",
+    outcome: "unknown",
+  };
+}
+
+/** Broker order records used for exact-id reconciliation, never fuzzy retry decisions. */
+export async function listTradovateOrders(userId: string): Promise<{
+  connected: boolean;
+  orders: unknown[];
+  note: string;
+}> {
+  const result = await authed<any[]>(userId, "/order/list");
+  if ("error" in result) return { connected: false, orders: [], note: result.error };
+  return {
+    connected: true,
+    orders: Array.isArray(result.data) ? result.data : [],
+    note: `Tradovate returned ${Array.isArray(result.data) ? result.data.length : 0} order(s).`,
+  };
 }
 
 /** Credential presence for other engines (broker-connected checks). */

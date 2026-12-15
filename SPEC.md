@@ -127,7 +127,11 @@ ZAR checks the owner context and then asks only for what is missing:
 
 Webull account data uses the provider's account-list, account-position, account-balance, and order-history APIs when the connected credential has the required access token. Tradovate remains available for supported futures execution.
 
-Live order authorization rechecks per-trade risk, existing open risk, recorded daily loss, and recorded drawdown before any provider call. Webull close orders must resolve to the entry trade's environment and, when recorded, its original account. A rejected external exit does not close the internal trade record.
+Live order authorization rechecks per-trade risk, existing open risk, recorded daily loss, and recorded drawdown before any provider call. Every external entry requires a stable `orderIntentId` or `Idempotency-Key`. The durable intent binds the exact request, owner, provider, account, and environment; an atomic create permits only one submission. Retries return the stored result, changed payloads conflict, and ambiguous transport/server outcomes become `unknown` instead of being retried. Internal trade creation has a separate atomic link claim so accepted-order retries cannot duplicate the journal/risk record.
+
+Order reconciliation uses exact provider order IDs or stable client order IDs through `GET /api/trading/execution/order-intents` and `POST /api/trading/execution/reconcile`. It records submitted, partially filled, filled, cancelled, rejected, and unknown/attention states. Similarity by symbol, quantity, or time is not sufficient to resolve an ambiguous order. Tradovate `clOrdId` is a reconciliation label only and must not be treated as provider-side idempotency.
+
+Webull close orders must resolve to the entry trade's environment and, when recorded, its original account. A rejected or unknown external exit does not close the internal trade record. Broker acceptance alone is not a completed exit: the trade remains open until exact-ID reconciliation confirms the exit filled, after which the same close intent can complete the internal close. Order-state reconciliation does not yet certify cash, positions, fees, or fill-price accounting; those remain separate production-readiness requirements.
 
 Numeric live limits are computed from ZILLION-recorded live trades. Production certification must reconcile external or manual broker activity before treating these limits as complete account-wide protection.
 
