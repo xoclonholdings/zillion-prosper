@@ -1,6 +1,11 @@
 import { createHmac, randomUUID, timingSafeEqual } from "crypto";
 import type { Express, NextFunction, Request, Response } from "express";
 
+import {
+  consumeOneUseGrant,
+  GrantReplayStorageError,
+  resetGrantReplayForTests,
+} from "./services/auth/GrantReplayStore";
 import { createOwnerContext } from "./services/auth/OwnerContext";
 import { runWithOwnerContext } from "./services/OwnerExecutionContext";
 
@@ -20,9 +25,6 @@ interface OwnerGrant {
   exp: number;
   nonce: string;
 }
-
-const consumedLaunchNonces = new Map<string, number>();
-const consumedCapabilityNonces = new Map<string, number>();
 
 function secret(): string {
   const value = process.env.ZILLION_CAPABILITY_SECRET?.trim() || "";
@@ -87,39 +89,21 @@ export function verifyOwnerGrant(token: string, expectedKind?: GrantKind): Owner
   return payload;
 }
 
-function consumeLaunchGrant(token: string): OwnerGrant {
+async function consumeLaunchGrant(token: string): Promise<OwnerGrant> {
   const grant = verifyOwnerGrant(token, "launch");
-  const now = Math.floor(Date.now() / 1000);
-  for (const [nonce, expiresAt] of consumedLaunchNonces) {
-    if (expiresAt <= now) consumedLaunchNonces.delete(nonce);
-  }
-  if (consumedLaunchNonces.has(grant.nonce)) {
-    throw new Error("Capital launch grant was already used.");
-  }
-  consumedLaunchNonces.set(grant.nonce, grant.exp);
+  await consumeOneUseGrant({ ...grant, kind: "launch" });
   return grant;
 }
 
-export function exchangeLaunchGrantForSession(token: string): {
+export async function exchangeLaunchGrantForSession(token: string): Promise<{
   ownerUserId: string;
   sessionToken: string;
-} {
-  const launch = consumeLaunchGrant(token);
+}> {
+  const launch = await consumeLaunchGrant(token);
   return {
     ownerUserId: launch.sub,
     sessionToken: issueOwnerGrant(launch.sub, "session"),
   };
-}
-
-function consumeCapabilityGrant(grant: OwnerGrant): void {
-  const now = Math.floor(Date.now() / 1000);
-  for (const [nonce, expiresAt] of consumedCapabilityNonces) {
-    if (expiresAt <= now) consumedCapabilityNonces.delete(nonce);
-  }
-  if (consumedCapabilityNonces.has(grant.nonce)) {
-    throw new Error("Capital capability grant was already used.");
-  }
-  consumedCapabilityNonces.set(grant.nonce, grant.exp);
 }
 
 function cookieValue(req: Request): string {
@@ -142,7 +126,7 @@ function attachOwner(req: Request, ownerUserId: string): void {
   (req as any).user = { claims: { sub: owner.ownerUserId } };
 }
 
-export function isAuthenticated(req: Request, res: Response, next: NextFunction): void {
+export async function isAuthenticated(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const token = tokenFrom(req);
     if (token) {
@@ -150,7 +134,7 @@ export function isAuthenticated(req: Request, res: Response, next: NextFunction)
       if (grant.kind !== "session" && grant.kind !== "capability") {
         throw new Error("Capital launch grant cannot authorize an API request.");
       }
-      if (grant.kind === "capability") consumeCapabilityGrant(grant);
+      if (grant.kind === "capability") await consumeOneUseGrant({ ...grant, kind: "capability" });
       attachOwner(req, grant.sub);
       runWithOwnerContext(grant.sub, next);
       return;
@@ -162,14 +146,18 @@ export function isAuthenticated(req: Request, res: Response, next: NextFunction)
     }
     res.status(401).json({ error: "Authenticated ZCOS owner is required." });
   } catch (error) {
+    if (error instanceof GrantReplayStorageError) {
+      res.status(503).json({ error: error.message });
+      return;
+    }
     res.status(401).json({ error: error instanceof Error ? error.message : "Invalid Capital grant." });
   }
 }
 
 export function setupLocalAuth(app: Express): void {
-  app.get("/auth/zcos", (req, res) => {
+  app.get("/auth/zcos", async (req, res) => {
     try {
-      const exchange = exchangeLaunchGrantForSession(String(req.query.token || ""));
+      const exchange = await exchangeLaunchGrantForSession(String(req.query.token || ""));
       const nextPath = String(req.query.next || "/");
       const safeNext = [
         "/",
@@ -198,7 +186,8 @@ export function setupLocalAuth(app: Express): void {
       });
       res.redirect(303, frontendOrigin ? `${frontendOrigin}${safeNext}` : safeNext);
     } catch (error) {
-      res.status(401).send(error instanceof Error ? error.message : "Invalid Capital grant.");
+      const unavailable = error instanceof GrantReplayStorageError;
+      res.status(unavailable ? 503 : 401).send(error instanceof Error ? error.message : "Invalid Capital grant.");
     }
   });
 
@@ -213,6 +202,5 @@ export function setupLocalAuth(app: Express): void {
 }
 
 export function resetConsumedLaunchGrantsForTests(): void {
-  consumedLaunchNonces.clear();
-  consumedCapabilityNonces.clear();
+  resetGrantReplayForTests();
 }

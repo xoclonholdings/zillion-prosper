@@ -1,5 +1,5 @@
 import { randomUUID } from "crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { placeWebullCloseOrder, placeWebullPaperOrder, placeWebullLiveOrder } from "./WebullBridge";
 import { TradingIntegrationsStore } from "./TradingIntegrationsStore";
@@ -28,7 +28,12 @@ const ORDER_INPUT = {
 };
 
 describe("Webull environment safety", () => {
+  beforeEach(() => {
+    process.env.ZILLION_CREDENTIAL_ENCRYPTION_KEY = "test-webull-encryption-key-with-at-least-32-characters";
+  });
+
   afterEach(() => {
+    delete process.env.ZILLION_CREDENTIAL_ENCRYPTION_KEY;
     vi.unstubAllGlobals();
   });
 

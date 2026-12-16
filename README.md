@@ -107,11 +107,32 @@ A GitHub Actions verification workflow also runs these commands on pushes to `ma
 
 ## Production configuration
 
+Deployment uses Node 22 and locked installs (`npm ci`). Startup refuses production traffic unless these are configured:
+
 - `DATABASE_URL` and `REQUIRE_DATABASE=true`
-- `ZILLION_CAPABILITY_SECRET`
-- `ZCOS_CAPABILITY_BASE_URL`
-- `FRONTEND_URL`
-- `ZILLION_LIVE_TRADING_CERTIFIED=true` only after production/security certification
+- `ZILLION_CAPABILITY_SECRET`: a random 32+ character HMAC root shared with ZCOS
+- `ZILLION_CREDENTIAL_ENCRYPTION_KEY`: a separate random 32+ character root used only for stored broker and market-data credentials
+- `ZCOS_CAPABILITY_BASE_URL` and, for a separate frontend, an HTTPS `FRONTEND_URL` origin
 - Client build variables `VITE_API_BASE_URL`, `VITE_ZAR_APP_URL`, and `VITE_ZCOS_PORTAL_URL`
+- `ZILLION_LIVE_TRADING_CERTIFIED=false` until a separate production/security certification is complete
+
+Keep the two server secrets distinct. The encryption key is not stored in state backups; losing it makes encrypted broker credentials unrecoverable. Changing it without a controlled re-encryption migration makes existing credentials unreadable. Store it in the deployment secret manager and a separate securely backed-up password manager, never in Git or chat.
+
+`/health` is process liveness. `/health/ready` additionally requires PostgreSQL and all canonical tables; Render uses it for health checks. Production startup applies additive migrations and encrypts legacy plaintext integration and market-data credentials before listening. CORS is limited to the configured frontend origin and supports the order `Idempotency-Key`. API/auth responses are `no-store`, and HTTP logs contain request IDs, paths without query strings, status, and duration—not bodies, cookies, or authorization headers.
+
+### Backup and recovery runbook
+
+Create and verify a logical backup with an operator-held `DATABASE_URL`:
+
+```sh
+npm run backup:create -- /secure/encrypted/zillion-backups
+npm run backup:verify -- /secure/encrypted/zillion-backups/<backup-file>.json
+```
+
+The backup covers `trading_state`, `budget_state`, `capital_migration_batches`, and consumed `auth_grant_nonces`. Rows are deterministic, counted, and SHA-256 checked; the file and sidecar checksum are created with owner-only permissions. Backups contain sensitive financial and encrypted credential records: encrypt the destination, restrict access, copy them off the database/host provider, monitor scheduled jobs, and test retention. Checksums detect accidental corruption; they are not a digital signature.
+
+Before production certification, perform a restore drill into an isolated Neon branch or staging database using provider point-in-time recovery. Point a staging deployment at that restored database with the same credential-encryption key and `ZILLION_LIVE_TRADING_CERTIFIED=false`; require `/health/ready`, verify representative owner reads, then create a staging backup and compare its per-table counts with the verified source backup. Never test recovery by overwriting the only production copy.
+
+The repository provides backup creation and integrity verification, but it does **not** claim that an external backup schedule, off-site copy, monitoring alert, or real staging restore has already been configured or passed. Those require deployment credentials and an auditable operator. Configure database point-in-time recovery and log retention/alerts in the hosting providers as separate launch gates.
 
 See [SPEC.md](./SPEC.md) and [MIGRATION_MANIFEST.md](./MIGRATION_MANIFEST.md).

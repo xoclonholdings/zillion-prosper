@@ -19,9 +19,9 @@ describe("ZCOS owner grants", () => {
     delete process.env.ZILLION_CAPABILITY_SECRET;
   });
 
-  it("exchanges a short launch grant for a longer Zillion session", () => {
+  it("exchanges a short launch grant for a longer Zillion session", async () => {
     const launch = issueOwnerGrant("owner-123", "launch", 90);
-    const exchange = exchangeLaunchGrantForSession(launch);
+    const exchange = await exchangeLaunchGrantForSession(launch);
     const session = verifyOwnerGrant(exchange.sessionToken, "session");
 
     expect(exchange.ownerUserId).toBe("owner-123");
@@ -29,10 +29,20 @@ describe("ZCOS owner grants", () => {
     expect(session.exp - session.iat).toBe(8 * 60 * 60);
   });
 
-  it("rejects replay of a consumed launch grant", () => {
+  it("rejects replay of a consumed launch grant", async () => {
     const launch = issueOwnerGrant("owner-123", "launch");
-    exchangeLaunchGrantForSession(launch);
-    expect(() => exchangeLaunchGrantForSession(launch)).toThrow(/already used/i);
+    await exchangeLaunchGrantForSession(launch);
+    await expect(exchangeLaunchGrantForSession(launch)).rejects.toThrow(/already used/i);
+  });
+
+  it("allows only one concurrent exchange of the same launch grant", async () => {
+    const launch = issueOwnerGrant("owner-123", "launch");
+    const results = await Promise.allSettled([
+      exchangeLaunchGrantForSession(launch),
+      exchangeLaunchGrantForSession(launch),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
   });
 
   it("rejects forged grants and prohibited owners", () => {
@@ -41,8 +51,8 @@ describe("ZCOS owner grants", () => {
     expect(() => issueOwnerGrant("user_001", "launch")).toThrow(/owner/i);
   });
 
-  it("does not accept a session token as a launch grant", () => {
+  it("does not accept a session token as a launch grant", async () => {
     const session = issueOwnerGrant("owner-123", "session");
-    expect(() => exchangeLaunchGrantForSession(session)).toThrow(/invalid/i);
+    await expect(exchangeLaunchGrantForSession(session)).rejects.toThrow(/invalid/i);
   });
 });

@@ -5,6 +5,7 @@ import type { ImageBlock, ReasoningEffort } from "../../core/providers/provider-
 import { formatResultsForPrompt, webSearch } from "../../services/WebSearchService";
 import { querySimilarResearch, storeResearchBrief } from "../../services/ChromaService";
 import { AgentApprovalAdapter } from "../../services/approval/AgentApprovalAdapter";
+import { logRuntimeEvent } from "../../services/RuntimeLogger";
 import { buildTradingKnowledgeContext } from "../../zcos/trading/TradingKnowledgeBase";
 import { TradingStore } from "../../zcos/trading/TradingStore";
 import { BudgetStore } from "../../services/budget/BudgetStore";
@@ -14,11 +15,9 @@ import {
   evaluateTreasuryReadiness,
   type IncomeSource,
 } from "../../../shared/budget-types";
-import { HUB_LOG_DIR, HUB_SHARED_MEMORY_DIR, REPO_ROOT } from "../../utils/repoPaths";
+import { REPO_ROOT } from "../../utils/repoPaths";
 
 const SKILL_PATH = path.resolve(REPO_ROOT, "server/agents/finance/SKILL.md");
-const FINANCE_LOG_DIR = path.resolve(HUB_LOG_DIR, "finance");
-const FINANCE_MEMORY_PATH = path.resolve(HUB_SHARED_MEMORY_DIR, "working/current-tasks.md");
 
 export interface FinanceAgentRequest {
   userId: string;
@@ -380,8 +379,7 @@ Return a direct operator-style response. Avoid vague motivation language.`.trim(
         ? "Review the technical patches and validate them through paper-trading metrics before changing live behavior."
         : "Review the proposed thesis, capital framework, risk controls, and validation requirements before treating any setup as execution-ready.",
     }).catch(() => {});
-    await this.writeToMemory(request, reply, scope, approval);
-    await this.log(request, reply, scope, approval);
+    await this.audit(request, reply, scope, approval);
 
     let approvalSuffix = "";
     if (approval) {
@@ -396,7 +394,12 @@ Return a direct operator-style response. Avoid vague motivation language.`.trim(
         });
         approvalSuffix = `\n\nLogged as task ${registered.task_id} (${registered.approval_status}). Admin will review before any capital movement or trade action.`;
       } catch (err) {
-        console.warn("[FinanceAgent] Approval registration failed:", err);
+        await logRuntimeEvent({
+          level: "warn",
+          source: "finance-agent",
+          event: "approval.registration_failed",
+          error: err instanceof Error ? err.message : String(err),
+        });
         approvalSuffix = "\n\nAdministrative approval is recommended before treating this as an execution-ready capital movement or live trade action.";
       }
     }
@@ -409,38 +412,22 @@ Return a direct operator-style response. Avoid vague motivation language.`.trim(
     };
   }
 
-  private static async writeToMemory(
+  private static async audit(
     request: FinanceAgentRequest,
     reply: string,
     capabilities: string[],
     requiresApproval: boolean,
-  ) {
-    try {
-      const entry = `\n## [${new Date().toISOString()}] Finance Agent\n**User**: ${request.userId}\n**Capabilities**: ${capabilities.map(capabilityLabel).join(", ")}\n**Approval**: ${requiresApproval ? "recommended" : "not required"}\n**Request**: ${request.task}\n**Response**: ${reply.slice(0, 320)}...\n`;
-      await fs.appendFile(FINANCE_MEMORY_PATH, entry);
-    } catch {}
-  }
-
-  private static async log(
-    request: FinanceAgentRequest,
-    reply: string,
-    capabilities: string[],
-    requiresApproval: boolean,
-  ) {
-    try {
-      await fs.mkdir(FINANCE_LOG_DIR, { recursive: true });
-      const logPath = path.join(FINANCE_LOG_DIR, `${new Date().toISOString().split("T")[0]}.log`);
-      const line =
-        JSON.stringify({
-          timestamp: new Date().toISOString(),
-          userId: request.userId,
-          conversationId: request.conversationId,
-          task: request.task,
-          replyLength: reply.length,
-          capabilities,
-          requiresApproval,
-        }) + "\n";
-      await fs.appendFile(logPath, line);
-    } catch {}
+  ): Promise<void> {
+    await logRuntimeEvent({
+      level: "info",
+      source: "finance-agent",
+      event: "analysis.completed",
+      userId: request.userId,
+      conversationId: request.conversationId,
+      taskLength: request.task.length,
+      replyLength: reply.length,
+      capabilities,
+      requiresApproval,
+    });
   }
 }

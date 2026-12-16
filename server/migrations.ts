@@ -1,6 +1,25 @@
 import { sql } from "drizzle-orm";
 import { db } from "./db";
 
+const REQUIRED_TABLES = [
+  "trading_state",
+  "budget_state",
+  "capital_migration_batches",
+  "auth_grant_nonces",
+] as const;
+
+export async function checkMigrationReadiness(): Promise<boolean> {
+  if (!db) return false;
+  const result = await db.execute(sql`
+    SELECT count(*)::int AS count
+    FROM pg_catalog.pg_tables
+    WHERE schemaname = current_schema()
+      AND tablename IN ('trading_state', 'budget_state', 'capital_migration_batches', 'auth_grant_nonces')
+  `);
+  const rows = (result as { rows?: Array<{ count?: number }> }).rows || [];
+  return Number(rows[0]?.count || 0) === REQUIRED_TABLES.length;
+}
+
 export async function runMigrations(): Promise<void> {
   if (!db) throw new Error("PostgreSQL is unavailable.");
   await db.execute(sql`
@@ -35,5 +54,18 @@ export async function runMigrations(): Promise<void> {
       outcome varchar NOT NULL,
       created_at timestamptz NOT NULL DEFAULT now()
     )
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS auth_grant_nonces (
+      nonce varchar PRIMARY KEY,
+      kind varchar NOT NULL,
+      owner_user_id varchar NOT NULL,
+      expires_at timestamptz NOT NULL,
+      consumed_at timestamptz NOT NULL DEFAULT now()
+    )
+  `);
+  await db.execute(sql`
+    CREATE INDEX IF NOT EXISTS auth_grant_nonces_expires_at_idx
+    ON auth_grant_nonces (expires_at)
   `);
 }

@@ -152,14 +152,23 @@ Investing never fabricates holdings, balances, cost basis, gains/losses, or tran
 - ZCOS issues 90-second `launch` or `capability` grants.
 - A launch grant is single-use and exchanges for an eight-hour HttpOnly ZILLION session.
 - A capability grant is single-use and authorizes one ZAR-to-ZILLION API request.
+- In production, launch/capability nonce consumption is an atomic PostgreSQL insert shared across application instances. Process-local replay maps are development-only; storage failure returns 503 rather than accepting the grant.
 - Default, anonymous, fallback, and malformed owners are rejected.
 - ZILLION-to-ZCOS messages are HMAC signed and replay protected by ZCOS.
 
 ## Data authority
 
-`trading_state` and `budget_state` are canonical in the ZILLION database. `capital_migration_batches` records controlled state imports. ZAR must not continue as a Finance or Trading writer after cutover.
+`trading_state` and `budget_state` are canonical in the ZILLION database. `capital_migration_batches` records controlled state imports. `auth_grant_nonces` durably records consumed one-use grants. ZAR must not continue as a Finance or Trading writer after cutover.
+
+Broker and market-data secrets use AES-256-GCM ciphertexts derived from a dedicated encryption key and bound to their storage context. Legacy plaintext values are readable for compatibility but are encrypted by startup migration or the next write. Credential status responses expose only presence, never plaintext or ciphertext.
 
 Provider holdings remain provider-authoritative observations unless and until a dedicated canonical portfolio record is introduced. Any future canonical portfolio state belongs to ZILLION rather than being duplicated into ZAR.
+
+## Production operations
+
+Production startup validates database, HMAC, credential-encryption, and gateway settings before listening. `/health` is liveness; `/health/ready` requires both database connectivity and canonical migrations. Shutdown stops new connections before draining the server and closing PostgreSQL. Structured request logs omit query strings, bodies, cookies, and credentials, and finance-agent audit events record metadata rather than prompt/response contents.
+
+Logical backups cover all canonical state tables and consumed one-use grants, include per-table hashes/counts and a file checksum, and are excluded from Git. Operators must separately configure encrypted off-site storage, scheduling, monitoring, retention, provider point-in-time recovery, and an isolated restore drill. Backup utility tests are not evidence that those external controls or a real production restore have occurred.
 
 ## Execution certification
 
