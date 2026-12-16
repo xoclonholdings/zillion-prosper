@@ -43,7 +43,8 @@ describe("ExternalOrderLifecycle", () => {
 
     expect(first.replayed).toBe(false);
     expect(first.intent.status).toBe("submitted");
-    expect(first.intent.clientOrderId).toBe(`zar_${order.intentId}`);
+    expect(first.intent.clientOrderId).toMatch(/^zarw_[a-f0-9]{27}$/);
+    expect(first.intent.clientOrderId).toHaveLength(32);
     expect(replay.replayed).toBe(true);
     expect(replay.intent.brokerOrderId).toBe("broker-1");
     expect(submit).toHaveBeenCalledTimes(1);

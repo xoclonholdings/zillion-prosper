@@ -106,8 +106,22 @@ function validateIntentId(intentId: string): string {
   return clean;
 }
 
-function clientOrderId(intentId: string): string {
-  return `zar_${intentId.trim().replace(/[^a-zA-Z0-9_-]/g, "")}`.slice(0, 64);
+function clientOrderId(input: ExternalOrderExecutionInput): string {
+  const intentId = input.intentId.trim();
+  if (input.provider === "webull") {
+    // Webull currently allows at most 32 characters. Hash the complete durable
+    // binding rather than truncating a readable UUID, which would discard its
+    // uniqueness and could collide across owners or accounts.
+    const binding = JSON.stringify([
+      input.userId,
+      input.provider,
+      input.environment,
+      input.accountId || "",
+      intentId,
+    ]);
+    return `zarw_${createHash("sha256").update(binding).digest("hex").slice(0, 27)}`;
+  }
+  return `zar_${intentId.replace(/[^a-zA-Z0-9_-]/g, "")}`.slice(0, 64);
 }
 
 function sameRequest(existing: ExternalOrderIntent, input: ExternalOrderExecutionInput): void {
@@ -144,7 +158,7 @@ export async function executeExternalOrder(
     provider: input.provider,
     environment: input.environment,
     accountId: input.accountId,
-    clientOrderId: clientOrderId(intentId),
+    clientOrderId: clientOrderId(input),
     requestHash: requestHash(input.request),
     request: normalize(input.request) as Record<string, unknown>,
     status: "submitting",
@@ -299,7 +313,7 @@ export function normalizeBrokerOrderStatus(value: unknown): ExternalOrderStatus 
   if (["partially_filled", "partial_fill", "partiallyfilled", "partial"].includes(status)) return "partially_filled";
   if (["cancelled", "canceled", "expired", "done_for_day"].includes(status)) return "cancelled";
   if (["rejected", "inactive", "failed", "failure"].includes(status)) return "rejected";
-  if (["new", "accepted", "open", "working", "active", "pending_new", "submitted", "queued"].includes(status)) return "submitted";
+  if (["new", "accepted", "open", "working", "active", "pending", "pending_new", "submitted", "queued"].includes(status)) return "submitted";
   return null;
 }
 

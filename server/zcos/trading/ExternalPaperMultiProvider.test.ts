@@ -1,5 +1,5 @@
 import { randomUUID } from "crypto";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { getExternalPaperReport } from "./ExternalPaperEngine";
 import { saveTradovateCredentials } from "./TradovateBridge";
@@ -20,6 +20,14 @@ function testUserId(): string {
 }
 
 describe("Tradovate connection recognized outside its own bridge", () => {
+  beforeEach(() => {
+    process.env.ZILLION_CREDENTIAL_ENCRYPTION_KEY = "test-tradovate-encryption-key-with-at-least-32-characters";
+  });
+
+  afterEach(() => {
+    delete process.env.ZILLION_CREDENTIAL_ENCRYPTION_KEY;
+  });
+
   it("getExternalPaperReport reports 'no broker connected' before any credentials are saved", async () => {
     const userId = testUserId();
     const report = await getExternalPaperReport(userId);

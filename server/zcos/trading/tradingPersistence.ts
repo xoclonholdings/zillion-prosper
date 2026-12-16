@@ -165,16 +165,16 @@ export async function listTradingObjects<T>(scope: string, keyPrefix?: string): 
   try {
     const prefix = `${scope.replace(/[^a-zA-Z0-9_-]/g, "_")}__${(keyPrefix || "").replace(/[^a-zA-Z0-9_-]/g, "_")}`;
     const files = (await fs.readdir(FALLBACK_DIR)).filter((file) => file.startsWith(prefix) && file.endsWith(".json"));
-    const rows: Array<{ key: string; data: T }> = [];
-    for (const file of files) {
+    const rows = await Promise.all(files.map(async (file): Promise<{ key: string; data: T } | null> => {
       try {
         const raw = await fs.readFile(path.resolve(FALLBACK_DIR, file), "utf8");
-        rows.push({ key: file.slice(prefix.length, -5), data: JSON.parse(raw) as T });
+        return { key: file.slice(prefix.length, -5), data: JSON.parse(raw) as T };
       } catch {
         /* Ignore malformed development-only fallback files. */
+        return null;
       }
-    }
-    return rows;
+    }));
+    return rows.filter((row): row is { key: string; data: T } => row !== null);
   } catch {
     return [];
   }

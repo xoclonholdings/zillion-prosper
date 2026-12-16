@@ -14,6 +14,7 @@ import { registerTradingTrainingRoutes } from "./routes-modules/trading-training
 import { logRuntimeEvent, requestLogging } from "./services/RuntimeLogger";
 import { migrateStoredMarketDataKeys } from "./zcos/trading/MarketDataKeysStore";
 import { migrateStoredIntegrationCredentials } from "./zcos/trading/TradingIntegrationsStore";
+import { migrateStoredTradovateCredentials } from "./zcos/trading/TradovateBridge";
 import { isLiveTradingCertified } from "./zcos/trading/LiveCertification";
 
 const config = loadRuntimeConfig();
@@ -139,13 +140,15 @@ async function start(): Promise<Server> {
 
   const migratedIntegrations = await migrateStoredIntegrationCredentials();
   const migratedMarketData = await migrateStoredMarketDataKeys();
-  if (migratedIntegrations > 0 || migratedMarketData) {
+  const migratedTradovate = await migrateStoredTradovateCredentials();
+  if (migratedIntegrations > 0 || migratedMarketData || migratedTradovate > 0) {
     await logRuntimeEvent({
       level: "info",
       source: "security",
       event: "legacy_credentials_encrypted",
       integrationRecords: migratedIntegrations,
       marketDataRecord: migratedMarketData,
+      tradovateRecords: migratedTradovate,
     });
   }
 

@@ -15,7 +15,7 @@ import { createHash, createHmac, randomUUID } from "crypto";
 
 const SIGN_ALGORITHM = "HMAC-SHA1";
 const SIGN_VERSION = "1.0";
-const INTERFACE_VERSION = "v2";
+const INTERFACE_VERSION = "v3";
 
 export interface WebullSignInput {
   path: string;

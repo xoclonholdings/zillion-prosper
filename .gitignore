@@ -8,5 +8,6 @@ dist/
 hub/
 uploads/
 .backups/
+.certification/
 *.log
 .DS_Store

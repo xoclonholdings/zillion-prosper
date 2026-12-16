@@ -86,7 +86,18 @@ export function endpointFor(rawEndpoint: string, mode: ExecutionAdapterStatus["m
  * sandbox/production pairing surface a clear error instead of a silent
  * hang.
  */
-export function webullCredentialCandidates(record: WebullConnection): WebullCredentialCandidate[] {
+export function isWebullCredentialEnvironment(
+  candidate: WebullCredentialCandidate,
+  expected: "sandbox" | "production",
+): boolean {
+  const expectedEndpoint = expected === "sandbox" ? DEFAULT_SANDBOX_ENDPOINT : DEFAULT_PRODUCTION_ENDPOINT;
+  return candidate.mode === expected && candidate.endpoint === expectedEndpoint;
+}
+
+export function webullCredentialCandidates(
+  record: WebullConnection,
+  expectedMode?: "sandbox" | "production",
+): WebullCredentialCandidate[] {
   const mode = environmentMode(resolvedValue(record, "environment", "WEBULL_ENVIRONMENT"));
   const configuredEndpoint = endpointFor(resolvedValue(record, "endpoint", "WEBULL_API_ENDPOINT"), mode);
   const endpoints: Array<{ endpoint: string; mode: ExecutionAdapterStatus["mode"] }> = [];
@@ -118,7 +129,9 @@ export function webullCredentialCandidates(record: WebullConnection): WebullCred
   };
   add("Render env", envValue("WEBULL_APP_KEY"), envValue("WEBULL_APP_SECRET"));
   add("saved UI", value(record, "appKey"), value(record, "appSecret"));
-  return candidates;
+  return expectedMode
+    ? candidates.filter((candidate) => isWebullCredentialEnvironment(candidate, expectedMode))
+    : candidates;
 }
 
 /**
