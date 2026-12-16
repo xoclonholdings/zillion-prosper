@@ -26,6 +26,8 @@ export {
   placeWebullPaperOrder,
   placeWebullCloseOrder,
   placeWebullLiveOrder,
+  cancelWebullOrder,
+  getWebullOrder,
   type WebullOrderInput,
   type WebullLiveOrderInput,
   type WebullOrderResult,

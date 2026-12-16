@@ -125,7 +125,7 @@ ZAR checks the owner context and then asks only for what is missing:
 7. Explicit production certification setting.
 8. Explicit user confirmation of the exact order through a short-lived, single-use approval bound to the complete execution and risk payload.
 
-Webull account data uses the provider's account-list, account-position, account-balance, and order-history APIs when the connected credential has the required access token. Tradovate remains available for supported futures execution.
+Webull account data uses Trading API v3 account-list, account-position, account-balance, and order-history endpoints when the connected credential has the required access token. Stock placement uses `/trading/orders/place` with `combo_type: "NORMAL"`; cancellation and current status use the exact client order ID through `/trading/orders/cancel` and `/trading/orders/get`. New Webull client IDs are deterministic 32-character hashes bound to owner, provider, environment, account, and durable intent. HTTP success without an exact acknowledgment is `unknown`, not accepted. Tradovate remains available for supported futures execution.
 
 Live order authorization rechecks per-trade risk, existing open risk, recorded daily loss, and recorded drawdown before any provider call. Every external entry requires a stable `orderIntentId` or `Idempotency-Key`. The durable intent binds the exact request, owner, provider, account, and environment; an atomic create permits only one submission. Retries return the stored result, changed payloads conflict, and ambiguous transport/server outcomes become `unknown` instead of being retried. Internal trade creation has a separate atomic link claim so accepted-order retries cannot duplicate the journal/risk record.
 
@@ -160,7 +160,7 @@ Investing never fabricates holdings, balances, cost basis, gains/losses, or tran
 
 `trading_state` and `budget_state` are canonical in the ZILLION database. `capital_migration_batches` records controlled state imports. `auth_grant_nonces` durably records consumed one-use grants. ZAR must not continue as a Finance or Trading writer after cutover.
 
-Broker and market-data secrets use AES-256-GCM ciphertexts derived from a dedicated encryption key and bound to their storage context. Legacy plaintext values are readable for compatibility but are encrypted by startup migration or the next write. Credential status responses expose only presence, never plaintext or ciphertext.
+Broker and market-data secrets use AES-256-GCM ciphertexts derived from a dedicated encryption key and bound to their storage context. This includes Tradovate's separate username, password, CID, and SEC store. Legacy plaintext values are readable for compatibility but are encrypted by startup migration or the next write. Credential status responses expose only presence, never plaintext or ciphertext. Tradovate authentication-token cache entries are bound to owner, environment, and a SHA-256 fingerprint of the complete decrypted credential configuration; credential writes invalidate that owner's cached tokens.
 
 Provider holdings remain provider-authoritative observations unless and until a dedicated canonical portfolio record is introduced. Any future canonical portfolio state belongs to ZILLION rather than being duplicated into ZAR.
 
@@ -173,6 +173,12 @@ Logical backups cover all canonical state tables and consumed one-use grants, in
 ## Execution certification
 
 Research, Simulation, broker connectivity, account inspection, order preparation, and governed approvals are implemented independently from the final production-execution certification.
+
+The sandbox-certification harness is credential-gated and has separate preflight and confirmed-order modes. Preflight requires a real Webull sandbox or Tradovate demo account-list response containing the exact pinned account and creates no order intent. Confirmed certification creates one durable intent, submits one non-marketable one-share/one-contract BUY limit order, proves same-intent replay does not resubmit, retrieves exact detail, reconciles exact identifiers, requests cancellation once, and requires terminal `cancelled` detail plus final reconciliation. A fill or rejection cannot satisfy cancellation certification. Tradovate current detail must match the numeric order ID, pinned account, and exact `clOrdId`; its cancel `commandId` is not terminal proof.
+
+Unknown submission or cancellation outcomes remain unresolved and fail closed. Bounded cleanup may run after failure when an exact order can be found, but unresolved cleanup remains visible and never authorizes a replacement order. Reusing an earlier intent cannot produce a fresh one-submission certification. Evidence contains whitelisted metadata and controlled check messages rather than credentials, tokens, raw broker response bodies, or complete order payloads. The operator commands and recovery procedure are in [SANDBOX_CERTIFICATION.md](./SANDBOX_CERTIFICATION.md).
+
+The harness and broker-shaped mocked tests do not constitute real broker certification. No real Webull or Tradovate sandbox/demo certification has occurred until an operator supplies stored sandbox/demo credentials and produces a successful real `certified` report. Even that report covers one order lifecycle only; it does not certify live trading, cash, positions, fees, actual fill-price accounting, account-wide risk, or flat positions.
 
 Live execution is fail-closed by default through `ZILLION_LIVE_TRADING_CERTIFIED=false`. The code path is not permanently disabled: an operator may set the value to `true` only after the deployment/security certification has been completed. Production broker connectivity, qualification, risk controls, and explicit order confirmation remain separate gates even after certification is enabled.
 

@@ -58,6 +58,16 @@ Webull exits use the same durable-intent protection and remain pinned to the ent
 
 No autonomous scheduler that transmits live trades is started by the application.
 
+### Sandbox certification
+
+Webull stock orders now use Trading API v3, `combo_type: "NORMAL"`, exact client-order acknowledgments, and deterministic 32-character client order IDs. Sandbox certification is pinned to the official sandbox host and a broker-returned exact account. Tradovate demo certification is pinned to the demo host, numeric broker order IDs, the exact account, and `clOrdId`; cancellation acknowledgment is followed by separate terminal order detail.
+
+Tradovate's separate credential store encrypts username, password, CID, and SEC values at rest and migrates legacy plaintext at startup. Tokens are isolated by owner, environment, and credential fingerprint and are invalidated when saved credentials change.
+
+The `certify:sandbox` command supports real account-only preflight and an explicitly confirmed one-share/one-contract sandbox/demo order lifecycle. A certified run requires one durable submission, replay without resubmission, exact reconciliation, cancellation, and terminal `cancelled` detail. Reports are owner-only sanitized JSON under `.certification/` by default. See [SANDBOX_CERTIFICATION.md](./SANDBOX_CERTIFICATION.md).
+
+The executable harness and broker-shaped mocked tests are implemented, but **no real Webull or Tradovate sandbox/demo certification has occurred yet**. Real certification remains credential-gated and does not certify live trading, cash/position/fee accounting, account-wide risk, or flat positions.
+
 ### Strategy validation
 
 Backtests include net-of-cost results, a chronological 70/30 in-sample/out-of-sample split, three sequential evaluation windows, parameter-sensitivity diagnostics, buy-and-hold context, and stop-first accounting for bars that touch both stop and target. Positive out-of-sample status requires at least 20 holdout trades. Sequential windows and sensitivity runs are stability diagnostics, not automatic parameter optimization or proof of a live edge.
@@ -82,6 +92,7 @@ Shared-domain selections transition directly into the corresponding ZCOS authori
 - Budget: implemented against the ZILLION budget system.
 - Trade / Simulation: implemented over the existing Trading Intelligence and paper-trading systems.
 - Trade / Live: implemented as a broker-connected prerequisite-driven workspace; production execution requires the explicit operator certification setting plus all live governance gates.
+- Broker sandbox certification: executable Webull/Tradovate harness and mocked lifecycle evidence implemented; real sandbox/demo certification remains unconfirmed until an operator produces a successful real report.
 - Invest: implemented against verified connected Webull positions, with brokerage-connect and statement-upload acquisition paths when ZAR needs a holdings source.
 - Shared domains: wired to their canonical ZCOS authorities.
 
@@ -118,7 +129,7 @@ Deployment uses Node 22 and locked installs (`npm ci`). Startup refuses producti
 
 Keep the two server secrets distinct. The encryption key is not stored in state backups; losing it makes encrypted broker credentials unrecoverable. Changing it without a controlled re-encryption migration makes existing credentials unreadable. Store it in the deployment secret manager and a separate securely backed-up password manager, never in Git or chat.
 
-`/health` is process liveness. `/health/ready` additionally requires PostgreSQL and all canonical tables; Render uses it for health checks. Production startup applies additive migrations and encrypts legacy plaintext integration and market-data credentials before listening. CORS is limited to the configured frontend origin and supports the order `Idempotency-Key`. API/auth responses are `no-store`, and HTTP logs contain request IDs, paths without query strings, status, and duration—not bodies, cookies, or authorization headers.
+`/health` is process liveness. `/health/ready` additionally requires PostgreSQL and all canonical tables; Render uses it for health checks. Production startup applies additive migrations and encrypts legacy plaintext integration, Tradovate, and market-data credentials before listening. CORS is limited to the configured frontend origin and supports the order `Idempotency-Key`. API/auth responses are `no-store`, and HTTP logs contain request IDs, paths without query strings, status, and duration—not bodies, cookies, or authorization headers.
 
 ### Backup and recovery runbook
 
@@ -135,4 +146,4 @@ Before production certification, perform a restore drill into an isolated Neon b
 
 The repository provides backup creation and integrity verification, but it does **not** claim that an external backup schedule, off-site copy, monitoring alert, or real staging restore has already been configured or passed. Those require deployment credentials and an auditable operator. Configure database point-in-time recovery and log retention/alerts in the hosting providers as separate launch gates.
 
-See [SPEC.md](./SPEC.md) and [MIGRATION_MANIFEST.md](./MIGRATION_MANIFEST.md).
+See [SPEC.md](./SPEC.md), [SANDBOX_CERTIFICATION.md](./SANDBOX_CERTIFICATION.md), and [MIGRATION_MANIFEST.md](./MIGRATION_MANIFEST.md).

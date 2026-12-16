@@ -1,6 +1,5 @@
 import type { ExecutionAccountSummary } from "./ExecutionAdapterTypes";
 import { TradingIntegrationsStore } from "./TradingIntegrationsStore";
-import { getWebullStatus } from "./WebullAuth";
 import {
   WEBULL_PROVIDER,
   explainWebullAuthFailure,
@@ -12,11 +11,11 @@ import {
   type WebullCredentialCandidate,
 } from "./WebullShared";
 
-/** GET /openapi/account/list (v2) — confirmed against Webull's Trading API. */
-const ACCOUNT_LIST_PATH = "/openapi/account/list";
-const ACCOUNT_BALANCE_PATH = "/openapi/assets/balance";
-const ACCOUNT_POSITIONS_PATH = "/openapi/assets/positions";
-const ORDER_HISTORY_PATH = "/openapi/trade/order/history";
+/** Current Webull Trading API v3 account and order-query paths. */
+const ACCOUNT_LIST_PATH = "/trading/accounts/list";
+const ACCOUNT_BALANCE_PATH = "/trading/assets/balances/get";
+const ACCOUNT_POSITIONS_PATH = "/trading/assets/positions/list";
+const ORDER_HISTORY_PATH = "/trading/orders/historical-orders/list";
 
 function parseAccounts(data: any): ExecutionAccountSummary[] {
   const raw = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
@@ -55,7 +54,7 @@ async function fetchAccountList(
       ok: false,
       accounts: [],
       message: explainWebullAuthFailure(
-        `HTTP ${result.status}: ${result.text.slice(0, 300)}`,
+        `HTTP ${result.status}${result.status === 401 ? " Unauthorized" : ""}`,
         candidate.endpoint,
       ),
     };
@@ -73,7 +72,10 @@ async function fetchAccountList(
  * reconcile the saved account id against Webull's live list, and persist the
  * credential source/endpoint that actually verified.
  */
-export async function testWebullConnection(userId: string): Promise<{
+export async function testWebullConnection(
+  userId: string,
+  options: { expectedMode?: "sandbox" | "production"; expectedAccountId?: string } = {},
+): Promise<{
   ok: boolean;
   endpoint?: string;
   accountCount?: number;
@@ -82,7 +84,7 @@ export async function testWebullConnection(userId: string): Promise<{
   message: string;
 }> {
   const connection = await getWebullConnection(userId);
-  const credentials = webullCredentialCandidates(connection);
+  const credentials = webullCredentialCandidates(connection, options.expectedMode);
   if (!credentials.length) {
     return {
       ok: false,
@@ -100,8 +102,12 @@ export async function testWebullConnection(userId: string): Promise<{
       continue;
     }
     const liveIds = result.accounts.map((account) => account.id);
-    const selectedAccountId =
-      savedAccountId && liveIds.includes(savedAccountId) ? savedAccountId : result.accounts[0]?.id;
+    if (options.expectedAccountId && !liveIds.includes(options.expectedAccountId)) {
+      failures.push(`${candidate.source} on ${candidate.endpoint}: the pinned account was not returned by Webull.`);
+      continue;
+    }
+    const selectedAccountId = options.expectedAccountId ||
+      (savedAccountId && liveIds.includes(savedAccountId) ? savedAccountId : result.accounts[0]?.id);
 
     const fieldsToSave: Record<string, string> = {
       endpoint: candidate.endpoint,
@@ -142,13 +148,11 @@ export async function listWebullAccounts(userId: string): Promise<{
   note: string;
 }> {
   const connection = await getWebullConnection(userId);
-  const credentials = webullCredentialCandidates(connection);
-  for (const candidate of credentials) {
-    const result = await fetchAccountList(candidate);
-    if (result.ok) return { connected: true, accounts: result.accounts, note: result.message };
-  }
-  const status = await getWebullStatus(userId);
-  return { connected: status.connected, accounts: status.accounts, note: status.note };
+  const candidate = resolveActiveWebullCredential(connection);
+  if (!candidate) return { connected: false, accounts: [], note: "No active Webull credential is available." };
+  const result = await fetchAccountList(candidate);
+  // A saved/configured account is not evidence of broker connectivity.
+  return { connected: result.ok, accounts: result.ok ? result.accounts : [], note: result.message };
 }
 
 async function authenticatedAccountRequest(userId: string, path: string, extraQuery: Record<string, string> = {}) {
@@ -166,12 +170,15 @@ async function authenticatedAccountRequest(userId: string, path: string, extraQu
     appKey: candidate.appKey,
     appSecret: candidate.appSecret,
     query: { account_id: accountId, ...extraQuery },
-    extraHeaders: { "x-access-token": accessToken, "x-version": "v2" },
+    extraHeaders: { "x-access-token": accessToken, "x-version": "v3" },
   });
   if (!result.ok) {
     return {
       ok: false as const,
-      note: result.error || explainWebullAuthFailure(`HTTP ${result.status}: ${result.text.slice(0, 300)}`, candidate.endpoint),
+      note: result.error || explainWebullAuthFailure(
+        `HTTP ${result.status}${result.status === 401 ? " Unauthorized" : ""}`,
+        candidate.endpoint,
+      ),
       data: null,
     };
   }
@@ -200,13 +207,13 @@ export async function listWebullPositions(userId: string): Promise<{
   return { connected: true, positions: raw, note: result.note };
 }
 
-/** Recent broker order history (up to 100 records in the default seven-day window). */
+/** First page of recent history; latest status should use exact order detail. */
 export async function listWebullOrders(userId: string): Promise<{
   connected: boolean;
   orders: unknown[];
   note: string;
 }> {
-  const result = await authenticatedAccountRequest(userId, ORDER_HISTORY_PATH, { page_size: "100" });
+  const result = await authenticatedAccountRequest(userId, ORDER_HISTORY_PATH);
   if (!result.ok) return { connected: false, orders: [], note: result.note };
   return { connected: true, orders: flattenOrders(result.data), note: result.note };
 }

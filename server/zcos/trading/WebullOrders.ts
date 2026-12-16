@@ -6,22 +6,18 @@ import { authorizeLiveOrderRisk, getLiveState } from "./LiveTradingEngine";
 import {
   explainWebullAuthFailure,
   getWebullConnection,
+  isWebullCredentialEnvironment,
   resolveActiveWebullCredential,
   webullFetch,
 } from "./WebullShared";
 import { isLiveTradingCertified } from "./LiveCertification";
 
-/**
- * Native Webull order placement. Confirmed against the official SDK's
- * PlaceOrderRequest and its own sample script (samples/order/
- * order_stock_client.py) — the order object uses `time_in_force` (not
- * `tif`) and `support_trading_session` (not `extended_hours_trading`),
- * and the body wraps a LIST of orders under `new_orders`, not a single
- * object. The prior Python helper got both of these wrong, which was
- * likely rejecting every real order regardless of the routing bug.
- */
+/** Current Webull Trading API v3 stock-order contracts. */
+const PLACE_ORDER_PATH = "/trading/orders/place";
+const CANCEL_ORDER_PATH = "/trading/orders/cancel";
+const ORDER_DETAIL_PATH = "/trading/orders/get";
 
-const PLACE_ORDER_PATH = "/openapi/trade/stock/order/place";
+type WebullEnvironment = "sandbox" | "production";
 
 export interface WebullOrderInput {
   symbol: string;
@@ -46,25 +42,56 @@ export interface WebullOrderResult {
   message: string;
 }
 
-function extractOrderId(data: any, clientOrderId: string): string {
-  if (data && typeof data === "object") {
-    const direct = data.order_id ?? data.orderId ?? data.client_order_id ?? data.clientOrderId;
-    if (direct) return String(direct);
-    const first = Array.isArray(data.data) ? data.data[0] : Array.isArray(data.orders) ? data.orders[0] : null;
-    if (first) {
-      const id = first.order_id ?? first.orderId ?? first.client_order_id ?? first.clientOrderId;
-      if (id) return String(id);
-    }
+interface WebullAcknowledgment {
+  clientOrderId: string;
+  orderId?: string;
+}
+
+function orderIdValue(value: unknown): string | undefined {
+  if (value === undefined || value === null || !String(value).trim()) return undefined;
+  return String(value);
+}
+
+function acknowledgmentCandidates(data: any): any[] {
+  if (!data || typeof data !== "object") return [];
+  const candidates = [data];
+  for (const key of ["data", "orders", "new_orders"]) {
+    const value = data[key];
+    if (Array.isArray(value)) candidates.push(...value);
+    else if (value && typeof value === "object") candidates.push(value);
   }
-  return clientOrderId;
+  return candidates;
 }
 
 /**
- * Place a real order on the connected Webull account. Uses the same
- * credential resolution as the connection test; the saved account is the
- * destination. Never fabricates a fill — Webull's exact response (accept
- * or reject) is what's returned.
+ * HTTP 200 is not sufficient evidence of an order acknowledgment. Require the
+ * exact client ID returned by Webull; never substitute our own ID as a broker ID.
  */
+function extractAcknowledgment(data: any, clientOrderId: string): WebullAcknowledgment | null {
+  for (const candidate of acknowledgmentCandidates(data)) {
+    const acknowledgedClientId = orderIdValue(candidate?.client_order_id ?? candidate?.clientOrderId);
+    if (acknowledgedClientId !== clientOrderId) continue;
+    return {
+      clientOrderId,
+      orderId: orderIdValue(candidate?.order_id ?? candidate?.orderId),
+    };
+  }
+  return null;
+}
+
+function validateOrder(input: WebullOrderInput, clientOrderId: string): string | null {
+  if (!/^[A-Z0-9][A-Z0-9.-]{0,31}$/i.test(input.symbol.trim())) return "A valid stock symbol is required.";
+  if (!Number.isInteger(input.quantity) || input.quantity < 1) return "Webull stock quantity must be a positive whole number.";
+  if (!/^[a-zA-Z0-9_-]{1,32}$/.test(clientOrderId)) {
+    return "Webull client order ID must contain 1-32 letters, numbers, underscores, or hyphens.";
+  }
+  if ((input.orderType || "LIMIT") === "LIMIT" && (!Number.isFinite(input.limitPrice) || Number(input.limitPrice) <= 0)) {
+    return "A positive finite limit price is required for a Webull limit order.";
+  }
+  return null;
+}
+
+/** Place one order against the currently resolved account and environment. */
 export async function placeWebullOrder(userId: string, input: WebullOrderInput): Promise<WebullOrderResult> {
   const status = await getWebullStatus(userId);
   if (!status.connected || !status.saved?.accountId) {
@@ -81,22 +108,26 @@ export async function placeWebullOrder(userId: string, input: WebullOrderInput):
   }
 
   const clientOrderId = input.clientOrderId || randomUUID().replace(/-/g, "");
+  const validationError = validateOrder(input, clientOrderId);
+  if (validationError) {
+    return { ok: false, outcome: "rejected", clientOrderId, environment: candidate.mode, message: validationError };
+  }
+
   const orderType = input.orderType || "LIMIT";
   const order: Record<string, unknown> = {
     client_order_id: clientOrderId,
+    combo_type: "NORMAL",
     symbol: input.symbol.toUpperCase(),
     instrument_type: "EQUITY",
     market: "US",
     order_type: orderType,
-    quantity: String(Math.max(1, Math.floor(input.quantity))),
+    quantity: String(input.quantity),
     support_trading_session: "CORE",
     side: input.side,
     time_in_force: "DAY",
     entrust_type: "QTY",
   };
-  if (orderType === "LIMIT" && typeof input.limitPrice === "number") {
-    order.limit_price = String(input.limitPrice);
-  }
+  if (orderType === "LIMIT") order.limit_price = String(input.limitPrice);
 
   const result = await webullFetch({
     host: candidate.endpoint,
@@ -112,7 +143,8 @@ export async function placeWebullOrder(userId: string, input: WebullOrderInput):
     return {
       ok: false,
       outcome: "unknown",
-      environment: status.mode,
+      clientOrderId,
+      environment: candidate.mode,
       message: `Could not reach Webull: ${result.error}. The order outcome is unknown; reconcile the client order id before any retry.`,
     };
   }
@@ -121,56 +153,58 @@ export async function placeWebullOrder(userId: string, input: WebullOrderInput):
     return {
       ok: false,
       outcome: ambiguous ? "unknown" : "rejected",
-      environment: status.mode,
-      message: explainWebullAuthFailure(`HTTP ${result.status}: ${result.text.slice(0, 400)}`, candidate.endpoint),
+      clientOrderId,
+      environment: candidate.mode,
+      message: explainWebullAuthFailure(
+        `HTTP ${result.status}${result.status === 401 ? " Unauthorized" : ""}`,
+        candidate.endpoint,
+      ),
+    };
+  }
+
+  const acknowledgment = extractAcknowledgment(result.data, clientOrderId);
+  if (!acknowledgment) {
+    return {
+      ok: false,
+      outcome: "unknown",
+      clientOrderId,
+      environment: candidate.mode,
+      message: "Webull returned HTTP success without an exact client-order acknowledgment. The outcome is unknown; query order detail before any retry.",
     };
   }
   return {
     ok: true,
     outcome: "accepted",
-    orderId: extractOrderId(result.data, clientOrderId),
+    orderId: acknowledgment.orderId,
     clientOrderId,
-    environment: status.mode,
-    message: `Webull accepted the ${input.side} ${orderType} order for ${input.quantity} ${input.symbol.toUpperCase()}.`,
+    environment: candidate.mode,
+    message: `Webull acknowledged the ${input.side} ${orderType} order for ${input.quantity} ${input.symbol.toUpperCase()}. Acceptance is not a fill.`,
   };
 }
 
-/**
- * External-paper order placement — hard-requires the resolved credential
- * to be a SANDBOX account. `placeWebullOrder` itself signs against
- * whichever environment the user's saved connection resolves to
- * (sandbox or production); without this check, a user whose saved
- * Webull connection is set to "production" would have a real order
- * placed on their real funded account by what the UI calls "paper
- * trading" — no governance gate, no confirmation. This refuses instead.
- */
+/** External-paper placement is restricted to the official Webull sandbox host. */
 export async function placeWebullPaperOrder(userId: string, input: WebullOrderInput): Promise<WebullOrderResult> {
   const connection = await getWebullConnection(userId);
   const candidate = resolveActiveWebullCredential(connection);
   if (!candidate) {
     return { ok: false, environment: "unknown", message: "No Webull credentials available." };
   }
-  if (candidate.mode !== "sandbox") {
+  if (!isWebullCredentialEnvironment(candidate, "sandbox")) {
     return {
       ok: false,
+      outcome: "rejected",
       environment: candidate.mode,
-      message:
-        "Refused: this Webull connection is configured for production, not sandbox. External paper trading only ever runs against a sandbox account — connect a sandbox Webull app, or use the governed live order path if you actually intend to trade the funded account.",
+      message: `Refused: external paper trading requires the official Webull sandbox endpoint and a sandbox connection, but the active connection is ${candidate.mode} on ${candidate.endpoint}.`,
     };
   }
   return placeWebullOrder(userId, input);
 }
 
-/**
- * Close an externally recorded position only against the same environment
- * (and, when available, account) used at entry. Closing is risk-reducing, so
- * it does not require new-entry qualification, but it must never cross from
- * a sandbox trade into a production account after a connection change.
- */
+/** Close only against the entry environment and account. */
 export async function placeWebullCloseOrder(
   userId: string,
   input: WebullOrderInput,
-  expectedEnvironment: "sandbox" | "production",
+  expectedEnvironment: WebullEnvironment,
   expectedAccountId?: string,
 ): Promise<WebullOrderResult> {
   const [status, connection] = await Promise.all([
@@ -184,6 +218,7 @@ export async function placeWebullCloseOrder(
   if (candidate.mode !== expectedEnvironment) {
     return {
       ok: false,
+      outcome: "rejected",
       environment: candidate.mode,
       message: `Refused: the trade belongs to ${expectedEnvironment}, but the current Webull connection is ${candidate.mode}. Reconnect the original environment before closing.`,
     };
@@ -191,6 +226,7 @@ export async function placeWebullCloseOrder(
   if (expectedAccountId && status.saved?.accountId !== expectedAccountId) {
     return {
       ok: false,
+      outcome: "rejected",
       environment: candidate.mode,
       message: "Refused: the current Webull account differs from the account used for entry. Reconnect the original account before closing.",
     };
@@ -198,30 +234,26 @@ export async function placeWebullCloseOrder(
   return placeWebullOrder(userId, input);
 }
 
-/**
- * Live (funded-account) order placement — hard-requires the resolved
- * credential to be PRODUCTION, and requires every governance gate from
- * the Live stage (qualification passed, broker connected, kill switch
- * armed) before signing anything. Numeric per-trade, daily-loss, open-risk,
- * and drawdown limits are checked again here so no route can bypass them.
- */
+/** Live placement retains every production governance and numeric-risk gate. */
 export async function placeWebullLiveOrder(userId: string, input: WebullLiveOrderInput): Promise<WebullOrderResult> {
   const connection = await getWebullConnection(userId);
   const candidate = resolveActiveWebullCredential(connection);
   if (!candidate) {
     return { ok: false, environment: "unknown", message: "No Webull credentials available." };
   }
-  if (candidate.mode !== "production") {
+  if (!isWebullCredentialEnvironment(candidate, "production")) {
     return {
       ok: false,
+      outcome: "rejected",
       environment: candidate.mode,
-      message: "Refused: this Webull connection is configured for sandbox, not production. Connect a production Webull app to place live orders on the funded account.",
+      message: `Refused: live orders require the official Webull production endpoint and a production connection, but the active connection is ${candidate.mode} on ${candidate.endpoint}.`,
     };
   }
   const live = await getLiveState(userId);
   if (!live.canExecute) {
     return {
       ok: false,
+      outcome: "rejected",
       environment: candidate.mode,
       message: `Refused by live-trading governance: ${live.blockers.join(" ")}`,
     };
@@ -229,6 +261,7 @@ export async function placeWebullLiveOrder(userId: string, input: WebullLiveOrde
   if (!isLiveTradingCertified()) {
     return {
       ok: false,
+      outcome: "rejected",
       environment: candidate.mode,
       message: "Live trading is blocked until ZILLION Prosper receives separate production certification.",
     };
@@ -237,9 +270,145 @@ export async function placeWebullLiveOrder(userId: string, input: WebullLiveOrde
   if (!risk.authorized) {
     return {
       ok: false,
+      outcome: "rejected",
       environment: candidate.mode,
       message: `Refused by live numeric risk limits: ${risk.blockers.join(" ")}`,
     };
   }
   return placeWebullOrder(userId, input);
+}
+
+async function resolvePinnedAccount(
+  userId: string,
+  expectedEnvironment: WebullEnvironment,
+  expectedAccountId: string,
+): Promise<
+  { candidate: NonNullable<ReturnType<typeof resolveActiveWebullCredential>>; accountId: string } |
+  { error: WebullOrderResult }
+> {
+  const [status, connection] = await Promise.all([getWebullStatus(userId), getWebullConnection(userId)]);
+  const candidate = resolveActiveWebullCredential(connection);
+  if (!candidate || !isWebullCredentialEnvironment(candidate, expectedEnvironment)) {
+    return {
+      error: {
+        ok: false,
+        outcome: "rejected",
+        environment: candidate?.mode || status.mode,
+        message: `Refused: this operation is pinned to the official Webull ${expectedEnvironment} environment.`,
+      },
+    };
+  }
+  if (!expectedAccountId || status.saved?.accountId !== expectedAccountId) {
+    return {
+      error: {
+        ok: false,
+        outcome: "rejected",
+        environment: candidate.mode,
+        message: "Refused: the selected Webull account does not exactly match the pinned account.",
+      },
+    };
+  }
+  return { candidate, accountId: expectedAccountId };
+}
+
+/** Request cancellation by account and exact client ID; confirmation is separate. */
+export async function cancelWebullOrder(
+  userId: string,
+  clientOrderId: string,
+  expectedEnvironment: WebullEnvironment,
+  expectedAccountId: string,
+): Promise<WebullOrderResult> {
+  const pinned = await resolvePinnedAccount(userId, expectedEnvironment, expectedAccountId);
+  if ("error" in pinned) return pinned.error;
+  if (!/^[a-zA-Z0-9_-]{1,32}$/.test(clientOrderId)) {
+    return {
+      ok: false,
+      outcome: "rejected",
+      clientOrderId,
+      environment: expectedEnvironment,
+      message: "A valid Webull client order ID is required for cancellation.",
+    };
+  }
+  const result = await webullFetch({
+    host: pinned.candidate.endpoint,
+    path: CANCEL_ORDER_PATH,
+    method: "POST",
+    appKey: pinned.candidate.appKey,
+    appSecret: pinned.candidate.appSecret,
+    body: { account_id: pinned.accountId, client_order_id: clientOrderId },
+    extraHeaders: { category: "US_STOCK" },
+  });
+  if (result.error) {
+    return {
+      ok: false,
+      outcome: "unknown",
+      clientOrderId,
+      environment: expectedEnvironment,
+      message: `Webull cancellation outcome is unknown: ${result.error}. Query order detail; do not assume cancellation.`,
+    };
+  }
+  if (!result.ok) {
+    const ambiguous = result.status === 408 || result.status === 409 || (result.status || 0) >= 500;
+    return {
+      ok: false,
+      outcome: ambiguous ? "unknown" : "rejected",
+      clientOrderId,
+      environment: expectedEnvironment,
+      message: `Webull cancellation was not acknowledged (HTTP ${result.status}). Query exact order detail before any further action.`,
+    };
+  }
+  const acknowledgment = extractAcknowledgment(result.data, clientOrderId);
+  if (!acknowledgment) {
+    return {
+      ok: false,
+      outcome: "unknown",
+      clientOrderId,
+      environment: expectedEnvironment,
+      message: "Webull cancellation returned HTTP success without an exact acknowledgment. Query order detail.",
+    };
+  }
+  return {
+    ok: true,
+    outcome: "accepted",
+    orderId: acknowledgment.orderId,
+    clientOrderId,
+    environment: expectedEnvironment,
+    message: "Webull acknowledged the cancellation request. The order is not cancelled until order detail confirms a terminal state.",
+  };
+}
+
+/** Latest detail for one exact order, preferred over delayed history/open lists. */
+export async function getWebullOrder(
+  userId: string,
+  clientOrderId: string,
+  expectedEnvironment: WebullEnvironment,
+  expectedAccountId: string,
+): Promise<{ connected: boolean; order: unknown | null; note: string }> {
+  const pinned = await resolvePinnedAccount(userId, expectedEnvironment, expectedAccountId);
+  if ("error" in pinned) return { connected: false, order: null, note: pinned.error.message };
+  const result = await webullFetch({
+    host: pinned.candidate.endpoint,
+    path: ORDER_DETAIL_PATH,
+    appKey: pinned.candidate.appKey,
+    appSecret: pinned.candidate.appSecret,
+    query: { account_id: pinned.accountId, client_order_id: clientOrderId },
+  });
+  if (!result.ok) {
+    return {
+      connected: false,
+      order: null,
+      note: result.error || `Webull order detail failed (HTTP ${result.status}). No broker response body was retained.`,
+    };
+  }
+  const orders = acknowledgmentCandidates(result.data).filter((candidate) =>
+    orderIdValue(candidate?.client_order_id ?? candidate?.clientOrderId) === clientOrderId
+  );
+  const order = orders.find((candidate) =>
+    candidate?.ordStatus ?? candidate?.status ?? candidate?.orderStatus ?? candidate?.order_status ?? candidate?.state
+  ) || orders[0];
+  return {
+    connected: true,
+    order: order || null,
+    note: orders.length ? "Webull returned the exact client order." : "Webull returned no exact client order match.",
+  };
 }

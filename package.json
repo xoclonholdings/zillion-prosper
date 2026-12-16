@@ -11,7 +11,8 @@
     "typecheck": "tsc -p server/tsconfig.json && tsc -p client/tsconfig.build.json",
     "test": "vitest run",
     "backup:create": "node --env-file-if-exists=.env --import tsx server/scripts/backupState.ts",
-    "backup:verify": "tsx server/scripts/verifyStateBackup.ts"
+    "backup:verify": "tsx server/scripts/verifyStateBackup.ts",
+    "certify:sandbox": "node --env-file-if-exists=.env --import tsx server/scripts/certifySandbox.ts"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2",
